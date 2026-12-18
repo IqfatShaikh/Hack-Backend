@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+uploads/
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Coverage & Build
+coverage/
+dist/
+build/
+
+# Prisma generated artifacts (if customized)
+prisma/migrations/*.sql.bak
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

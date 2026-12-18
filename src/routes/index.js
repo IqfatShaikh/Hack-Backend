@@ -1,0 +1,42 @@
+import { Router } from 'express';
+import aiRiskRoutes from './aiRisk.routes.js';
+import analyticsRoutes from './analytics.routes.js';
+import assignmentRoutes from './assignment.routes.js';
+import authRoutes from './auth.routes.js';
+import bookingRoutes from './booking.routes.js';
+import healthRoutes from './health.routes.js';
+import incidentRoutes from './incident.routes.js';
+import iotRoutes from './iot.routes.js';
+import localityRoutes from './locality.routes.js';
+import monitoringRoutes from './monitoring.routes.js';
+import notificationRoutes from './notification.routes.js';
+import publicComplaintRoutes from './publicComplaint.routes.js';
+import readingRoutes from './reading.routes.js';
+import sensorAlertRoutes from './sensorAlert.routes.js';
+import sensorRoutes from './sensor.routes.js';
+import tankerRoutes from './tanker.routes.js';
+import userRoutes from './user.routes.js';
+import voiceAssistantRoutes from '../modules/voiceAssistant/voiceAssistant.routes.js';
+
+const router = Router();
+
+router.use('/health', healthRoutes);
+router.use('/auth', authRoutes);
+router.use('/users', userRoutes);
+router.use('/localities', localityRoutes);
+router.use('/incidents', incidentRoutes);
+router.use('/assignments', assignmentRoutes);
+router.use('/tankers', tankerRoutes);
+router.use('/bookings', bookingRoutes);
+router.use('/notifications', notificationRoutes);
+router.use('/sensors', sensorRoutes);
+router.use('/iot', iotRoutes);
+router.use('/readings', readingRoutes);
+router.use('/sensor-alerts', sensorAlertRoutes);
+router.use('/analytics', analyticsRoutes);
+router.use('/ai', aiRiskRoutes);
+router.use('/public-complaints', publicComplaintRoutes);
+router.use('/monitoring', monitoringRoutes);
+router.use('/voice', voiceAssistantRoutes);
+
+export default router;
