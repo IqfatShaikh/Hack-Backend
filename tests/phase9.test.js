@@ -14,7 +14,7 @@ const BACKEND_DIR = path.resolve(__dirname, '..');
 const LOCAL_UPLOAD_DIR = path.resolve(BACKEND_DIR, 'uploads/incidents');
 
 const { default: app } = await import('../src/app.js');
-const { env, assertProductionConfig } = await import('../src/config/env.js');
+const { env, assertProductionConfig, normalizeDatabaseUrl } = await import('../src/config/env.js');
 const { prisma, connectDatabase, disconnectDatabase } = await import('../src/config/database.js');
 const { errorHandler } = await import('../src/middlewares/errorHandler.js');
 const { sanitizeLogMeta } = await import('../src/utils/logger.js');
@@ -451,6 +451,20 @@ test('Phase 9 (API Hardening, Rate Limiting, CORS, Logging & Production Config):
       jwtRefreshSecret: 'a_very_strong_random_refresh_secret_32_chars_plus',
       corsOrigins: '*',
     })
+  );
+
+  // 7b. DATABASE_URL normalizer handles quoted Render strings, special chars in password & invalid ports
+  assert.equal(
+    normalizeDatabaseUrl('"mysql://aqxuser:simplepass@db.example.com:3306/aquanex?ssl-mode=REQUIRED"'),
+    'mysql://aqxuser:simplepass@db.example.com:3306/aquanex?ssl-mode=REQUIRED'
+  );
+  assert.equal(
+    normalizeDatabaseUrl('mysql://aqxuser:p@ss#1/word@db.example.com:21094/defaultdb'),
+    'mysql://aqxuser:p%40ss%231%2Fword@db.example.com:21094/defaultdb'
+  );
+  assert.throws(
+    () => normalizeDatabaseUrl('mysql://USER:PASSWORD@HOST:PORT/DATABASE'),
+    /Invalid port "PORT" in DATABASE_URL/
   );
 
   // Real Node process check: starting env.js in production with weak secret fails cleanly

@@ -8,6 +8,84 @@ const __dirname = path.dirname(__filename);
 // Load environment variables from backend/.env
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
+const stripOuterQuotes = (val) =>
+  String(val || '')
+    .trim()
+    .replace(/^(['"])([\s\S]*)\1$/, '$2')
+    .trim();
+
+/**
+ * Normalizes DATABASE_URL from .env or Render/cloud dashboards:
+ * - Strips accidental outer quotes/whitespace
+ * - Validates mysql:// scheme and numeric port
+ * - Safely percent-encodes unescaped special characters in database username/password
+ */
+export const normalizeDatabaseUrl = (rawUrl) => {
+  const cleaned = stripOuterQuotes(rawUrl);
+  if (!cleaned) {
+    return '';
+  }
+
+  const schemeMatch = cleaned.match(/^(mysqls?):\/\/([\s\S]+)$/i);
+  if (!schemeMatch) {
+    throw new Error(
+      'Invalid DATABASE_URL format. Must begin with mysql:// (e.g., mysql://user:password@host:3306/database).'
+    );
+  }
+
+  const scheme = schemeMatch[1].toLowerCase();
+  const remainder = schemeMatch[2];
+  const atIdx = remainder.lastIndexOf('@');
+  const userInfo = atIdx >= 0 ? remainder.slice(0, atIdx) : '';
+  const hostAndPath = atIdx >= 0 ? remainder.slice(atIdx + 1) : remainder;
+
+  const hpMatch = hostAndPath.match(/^([^/?]+)([\s\S]*)$/);
+  const hostPort = hpMatch ? hpMatch[1] : '';
+  const pathAndQuery = hpMatch ? hpMatch[2] : '';
+
+  if (!hostPort) {
+    throw new Error('Invalid DATABASE_URL: missing database host.');
+  }
+
+  if (hostPort.includes(':')) {
+    const lastColon = hostPort.lastIndexOf(':');
+    const hostPart = hostPort.slice(0, lastColon);
+    const portPart = hostPort.slice(lastColon + 1);
+    const portNum = Number.parseInt(portPart, 10);
+    if (!hostPart || !/^\d+$/.test(portPart) || portNum < 1 || portNum > 65535) {
+      throw new Error(
+        `Invalid port "${portPart}" in DATABASE_URL. Provide a numeric MySQL port (e.g. 3306) without placeholders or outer quotes.`
+      );
+    }
+  }
+
+  if (!userInfo) {
+    return `${scheme}://${hostPort}${pathAndQuery}`;
+  }
+
+  const encodeCredential = (rawCred) => {
+    // Only encode when unescaped reserved URL characters exist so pre-encoded passwords stay intact
+    if (/[@#/?:\s]/.test(rawCred)) {
+      let decoded = rawCred;
+      try {
+        decoded = decodeURIComponent(rawCred);
+      } catch {
+        decoded = rawCred;
+      }
+      return encodeURIComponent(decoded);
+    }
+    return rawCred;
+  };
+
+  const colonIdx = userInfo.indexOf(':');
+  const encodedAuth =
+    colonIdx >= 0
+      ? `${encodeCredential(userInfo.slice(0, colonIdx))}:${encodeCredential(userInfo.slice(colonIdx + 1))}`
+      : encodeCredential(userInfo);
+
+  return `${scheme}://${encodedAuth}@${hostPort}${pathAndQuery}`;
+};
+
 const nodeEnv = process.env.NODE_ENV || 'development';
 const port = Number.parseInt(process.env.PORT || '5000', 10);
 const bcryptSaltRounds = Number.parseInt(process.env.BCRYPT_SALT_ROUNDS || '12', 10);
@@ -20,14 +98,21 @@ if (Number.isNaN(bcryptSaltRounds) || bcryptSaltRounds < 4 || bcryptSaltRounds >
   throw new Error('Invalid BCRYPT_SALT_ROUNDS. Must be between 4 and 20.');
 }
 
-if (nodeEnv !== 'test' && !process.env.DATABASE_URL) {
+const databaseUrl = normalizeDatabaseUrl(process.env.DATABASE_URL || '');
+if (databaseUrl) {
+  process.env.DATABASE_URL = databaseUrl;
+}
+
+if (nodeEnv !== 'test' && !databaseUrl) {
   throw new Error('Missing required environment variable: DATABASE_URL');
 }
 
 const jwtAccessSecret =
-  process.env.JWT_ACCESS_SECRET || (nodeEnv === 'test' ? 'test_access_secret_key' : '');
+  stripOuterQuotes(process.env.JWT_ACCESS_SECRET) ||
+  (nodeEnv === 'test' ? 'test_access_secret_key' : '');
 const jwtRefreshSecret =
-  process.env.JWT_REFRESH_SECRET || (nodeEnv === 'test' ? 'test_refresh_secret_key' : '');
+  stripOuterQuotes(process.env.JWT_REFRESH_SECRET) ||
+  (nodeEnv === 'test' ? 'test_refresh_secret_key' : '');
 
 if (nodeEnv !== 'test' && (!jwtAccessSecret || !jwtRefreshSecret)) {
   throw new Error(
@@ -121,7 +206,7 @@ const parsePositiveInt = (rawValue, fallback) => {
 
 assertProductionConfig({
   nodeEnv,
-  databaseUrl: process.env.DATABASE_URL || '',
+  databaseUrl,
   jwtAccessSecret,
   jwtRefreshSecret,
   corsOrigins,
@@ -152,7 +237,7 @@ export const env = Object.freeze({
   port,
   apiPrefix: process.env.API_PREFIX || '/api/v1',
   corsOrigins,
-  databaseUrl: process.env.DATABASE_URL || '',
+  databaseUrl,
   jwtAccessSecret,
   jwtRefreshSecret,
   jwtAccessExpiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '15m',

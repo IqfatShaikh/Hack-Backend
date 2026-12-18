@@ -10,6 +10,7 @@ const globalForPrisma = globalThis;
 export const prisma =
   globalForPrisma.__aquanexPrisma ||
   new PrismaClient({
+    ...(env.databaseUrl ? { datasources: { db: { url: env.databaseUrl } } } : {}),
     log: env.isDevelopment ? ['warn', 'error'] : ['error'],
   });
 
