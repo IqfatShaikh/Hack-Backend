@@ -4,6 +4,7 @@ import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
 import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
 import { hashPassword } from '../utils/password.js';
+import { invalidateAuthUserCache } from '../middlewares/auth.middleware.js';
 
 const USER_SAFE_SELECT = {
   id: true,
@@ -182,7 +183,7 @@ export const updateUserStatus = async ({ adminId, targetUserId, isActive }) => {
     throw ApiError.notFound(API_MESSAGES.RECORD_NOT_FOUND);
   }
 
-  return runTransaction(async (tx) => {
+  const result = await runTransaction(async (tx) => {
     const updatedUser = await tx.user.update({
       where: { id: targetUserId },
       data: { isActive },
@@ -198,6 +199,9 @@ export const updateUserStatus = async ({ adminId, targetUserId, isActive }) => {
 
     return updatedUser;
   });
+
+  invalidateAuthUserCache(targetUserId);
+  return result;
 };
 
 /**
@@ -254,6 +258,14 @@ export const updateUserRole = async ({ adminId, targetUserId, role, localityId }
 
     return updatedUser;
   });
+
+  // Ensure updated role/locality is reflected immediately by auth cache
+  const updated = await prisma.user.findUnique({
+    where: { id: targetUserId },
+    select: USER_SAFE_SELECT,
+  });
+  invalidateAuthUserCache(targetUserId);
+  return updated;
 };
 
 /**
@@ -391,7 +403,7 @@ export const updateMyProfile = async ({ userId, name, phone }) => {
     }
   }
 
-  return prisma.user.update({
+  const updated = await prisma.user.update({
     where: { id: userId },
     data: {
       ...(name !== undefined ? { name } : {}),
@@ -399,6 +411,8 @@ export const updateMyProfile = async ({ userId, name, phone }) => {
     },
     select: USER_SAFE_SELECT,
   });
+  invalidateAuthUserCache(userId);
+  return updated;
 };
 
 /**
