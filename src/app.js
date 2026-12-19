@@ -58,6 +58,20 @@ if (!env.isTest) {
   );
 }
 
+// Root service status & Render health-check probes (GET / and HEAD /)
+app.get('/', (req, res) => {
+  res.status(200).json({
+    success: true,
+    service: 'AQUANEX Backend API',
+    status: 'ok',
+    apiPrefix: env.apiPrefix,
+  });
+});
+
+app.head('/', (req, res) => {
+  res.status(200).end();
+});
+
 // Mount versioned REST API routes
 app.use(env.apiPrefix, apiRouter);
 
