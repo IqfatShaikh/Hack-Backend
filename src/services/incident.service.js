@@ -1,4 +1,4 @@
-import { prisma } from '../config/database.js';
+import { prisma, runTransaction } from '../config/database.js';
 import {
   INCIDENT_STATUS,
   INCIDENT_STATUS_TRANSITIONS,
@@ -7,6 +7,12 @@ import {
 import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import {
+  COUNTER_COLLECTIONS,
+  allocateSequenceIds,
+  getNextSequenceId,
+} from '../utils/idGenerator.js';
+import { toCoordinateFloat } from '../utils/numericPrecision.js';
 import {
   deleteStoredAsset,
   storeIncidentMediaFile,
@@ -179,15 +185,19 @@ export const createIncident = async ({ requester, payload }) => {
     throw ApiError.notFound(API_MESSAGES.LOCALITY_NOT_FOUND);
   }
 
-  return prisma.$transaction(async (tx) => {
+  return runTransaction(async (tx) => {
+    const incidentId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.INCIDENTS);
+    const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
+
     const incident = await tx.incident.create({
       data: {
+        id: incidentId,
         reporterId: requester.id,
         localityId: locality.id,
         category: payload.category,
         description: payload.description,
-        latitude: String(payload.latitude),
-        longitude: String(payload.longitude),
+        latitude: toCoordinateFloat(payload.latitude),
+        longitude: toCoordinateFloat(payload.longitude),
         address: payload.address,
         locationSource: payload.locationSource || 'GPS',
         source: payload.source || 'CITIZEN_APP',
@@ -199,6 +209,7 @@ export const createIncident = async ({ requester, payload }) => {
 
     await tx.statusHistory.create({
       data: {
+        id: historyId,
         recordType: 'INCIDENT',
         recordId: incident.id,
         oldStatus: null,
@@ -245,8 +256,8 @@ export const listIncidents = async ({ requester, filters }) => {
   }
   if (filters.search) {
     where.OR = [
-      { description: { contains: filters.search } },
-      { address: { contains: filters.search } },
+      { description: { contains: filters.search, mode: 'insensitive' } },
+      { address: { contains: filters.search, mode: 'insensitive' } },
     ];
   }
 
@@ -424,14 +435,11 @@ export const updateIncidentStatus = async ({
     }
   }
 
-  return prisma.$transaction(async (tx) => {
-    const lockedRows = await tx.$queryRaw`
-      SELECT id, status, duplicate_of_id AS duplicateOfId
-      FROM incidents
-      WHERE id = ${incidentId}
-      FOR UPDATE
-    `;
-    const lockedIncident = lockedRows[0];
+  return runTransaction(async (tx) => {
+    const lockedIncident = await tx.incident.findUnique({
+      where: { id: incidentId },
+      select: { id: true, status: true, duplicateOfId: true },
+    });
     if (!lockedIncident) {
       throw ApiError.notFound(API_MESSAGES.INCIDENT_NOT_FOUND);
     }
@@ -443,19 +451,28 @@ export const updateIncidentStatus = async ({
       );
     }
 
-    const updated = await tx.incident.update({
-      where: { id: incidentId },
+    const claim = await tx.incident.updateMany({
+      where: { id: incidentId, status: lockedIncident.status },
       data: {
         status: nextStatus,
         ...(nextStatus === INCIDENT_STATUS.DUPLICATE
           ? { duplicateOfId: resolvedDuplicateId }
           : {}),
       },
+    });
+    if (claim.count === 0) {
+      throw ApiError.conflict('Incident status changed concurrently; please retry');
+    }
+
+    const updated = await tx.incident.findUnique({
+      where: { id: incidentId },
       select: buildIncidentSelectForRole(requester.role),
     });
 
+    const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: historyId,
         recordType: 'INCIDENT',
         recordId: incidentId,
         oldStatus: lockedIncident.status,
@@ -518,11 +535,19 @@ export const addIncidentMedia = async ({
       uploadedAssets.push(stored);
     }
 
-    const createdMedia = await prisma.$transaction(async (tx) => {
+    const mediaIds = await allocateSequenceIds(
+      prisma,
+      COUNTER_COLLECTIONS.INCIDENT_MEDIA,
+      uploadedAssets.length
+    );
+
+    const createdMedia = await runTransaction(async (tx) => {
       const records = [];
-      for (const asset of uploadedAssets) {
+      for (let i = 0; i < uploadedAssets.length; i += 1) {
+        const asset = uploadedAssets[i];
         const mediaRow = await tx.incidentMedia.create({
           data: {
+            id: mediaIds[i],
             incidentId,
             mediaUrl: asset.mediaUrl,
             publicId: asset.publicId,
@@ -624,12 +649,12 @@ export const getNearbyPublicIncidents = async ({ requester, filters }) => {
   const lngDelta = radiusKm / (111.32 * cosLat);
 
   where.latitude = {
-    gte: Math.max(-90, latitude - latDelta).toFixed(7),
-    lte: Math.min(90, latitude + latDelta).toFixed(7),
+    gte: toCoordinateFloat(Math.max(-90, latitude - latDelta)),
+    lte: toCoordinateFloat(Math.min(90, latitude + latDelta)),
   };
   where.longitude = {
-    gte: Math.max(-180, longitude - lngDelta).toFixed(7),
-    lte: Math.min(180, longitude + lngDelta).toFixed(7),
+    gte: toCoordinateFloat(Math.max(-180, longitude - lngDelta)),
+    lte: toCoordinateFloat(Math.min(180, longitude + lngDelta)),
   };
 
   const candidates = await prisma.incident.findMany({

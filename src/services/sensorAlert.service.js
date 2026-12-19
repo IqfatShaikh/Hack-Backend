@@ -3,6 +3,8 @@ import { ALERT_SEVERITY, ALERT_STATUS } from '../constants/iot.js';
 import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
+import { toReadingFloat } from '../utils/numericPrecision.js';
 import { createBulkNotifications } from './notification.service.js';
 
 const getPermittedLocalityIds = (user) => {
@@ -230,14 +232,14 @@ export const evaluateReadingThresholds = async ({ device, reading, tx }) => {
         where: { id: existingAlert.id },
         data: {
           latestReadingId: reading.id,
-          observedValue: reading.value,
+          observedValue: toReadingFloat(reading.value),
           lastDetectedAt: reading.recordedAt,
           occurrenceCount: { increment: 1 },
           anomalyType,
           ...(isEscalation
             ? {
                 severity: ALERT_SEVERITY.CRITICAL,
-                thresholdValue: Number(violatedThresholdValue).toFixed(4),
+                thresholdValue: toReadingFloat(violatedThresholdValue),
                 title,
                 message,
               }
@@ -267,8 +269,10 @@ export const evaluateReadingThresholds = async ({ device, reading, tx }) => {
       };
     }
 
+    const alertId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.SENSOR_ALERTS);
     const createdAlert = await tx.sensorAlert.create({
       data: {
+        id: alertId,
         deviceId: device.id,
         localityId: device.localityId,
         parameter: reading.parameter,
@@ -277,8 +281,8 @@ export const evaluateReadingThresholds = async ({ device, reading, tx }) => {
         status: ALERT_STATUS.ACTIVE,
         title,
         message,
-        observedValue: reading.value,
-        thresholdValue: Number(violatedThresholdValue).toFixed(4),
+        observedValue: toReadingFloat(reading.value),
+        thresholdValue: toReadingFloat(violatedThresholdValue),
         unit: reading.unit,
         occurrenceCount: 1,
         anomalyType,

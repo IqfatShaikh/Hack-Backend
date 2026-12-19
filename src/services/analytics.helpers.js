@@ -1,4 +1,3 @@
-import { Prisma } from '@prisma/client';
 import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
@@ -152,25 +151,25 @@ export const formatTimeSeriesChart = (rows, datasetLabel) => {
 };
 
 /**
- * Builds parameterized SQL IN clause for optional localityId filtering.
+ * Formats a Date into UTC `YYYY-MM-DD` bucket matching MySQL DATE_FORMAT('%Y-%m-%d').
  */
-export const sqlLocalityClause = (columnSql, localityIds) => {
-  if (!localityIds) {
-    return Prisma.empty;
-  }
-  if (localityIds.length === 0) {
-    return Prisma.sql`1 = 0`;
-  }
-  return Prisma.sql`${columnSql} IN (${Prisma.join(localityIds)})`;
+export const toUtcDateBucket = (dateInput) => {
+  const d = new Date(dateInput);
+  return d.toISOString().slice(0, 10);
 };
 
 /**
- * Joins non-empty Prisma.Sql clauses with AND.
+ * Aggregates records into sorted `{ bucket, count }` UTC daily time-series rows.
  */
-export const buildSqlWhere = (clauses) => {
-  const active = clauses.filter((c) => c && c !== Prisma.empty);
-  if (active.length === 0) {
-    return Prisma.empty;
+export const bucketCountByDate = (records, dateField) => {
+  const counts = new Map();
+  for (const row of records) {
+    const val = row?.[dateField];
+    if (!val) continue;
+    const bucket = toUtcDateBucket(val);
+    counts.set(bucket, (counts.get(bucket) || 0) + 1);
   }
-  return Prisma.sql`WHERE ${Prisma.join(active, ' AND ')}`;
+  return Array.from(counts.entries())
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([bucket, count]) => ({ bucket, count }));
 };

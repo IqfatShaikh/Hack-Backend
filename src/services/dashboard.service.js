@@ -1,4 +1,3 @@
-import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import {
   ASSIGNMENT_STATUS,
@@ -204,19 +203,44 @@ export const getAdminLocalityComparison = async ({ filters = {} }) => {
       },
       _count: { _all: true },
     }),
-    prisma.$queryRaw`
-      SELECT sd.locality_id AS localityId,
-             sr.parameter,
-             sr.unit,
-             sr.source,
-             COUNT(*) AS count,
-             AVG(sr.value) AS avgValue
-      FROM sensor_readings sr
-      INNER JOIN sensor_devices sd ON sd.id = sr.device_id
-      ${localityIds ? Prisma.sql`WHERE sd.locality_id IN (${Prisma.join(localityIds)})` : Prisma.empty}
-      GROUP BY sd.locality_id, sr.parameter, sr.unit, sr.source
-    `,
+    prisma.sensorReading.findMany({
+      where: localityIds
+        ? { device: { localityId: { in: localityIds } } }
+        : undefined,
+      select: {
+        parameter: true,
+        unit: true,
+        source: true,
+        value: true,
+        device: { select: { localityId: true } },
+      },
+    }),
   ]);
+
+  const readingGroupMap = new Map();
+  for (const r of readingSummaryRows) {
+    const locId = r.device?.localityId;
+    if (!locId) continue;
+    const key = `${locId}|${r.parameter}|${r.unit}|${r.source}`;
+    let grp = readingGroupMap.get(key);
+    if (!grp) {
+      grp = {
+        localityId: locId,
+        parameter: r.parameter,
+        unit: r.unit,
+        source: r.source,
+        count: 0,
+        sum: 0,
+      };
+      readingGroupMap.set(key, grp);
+    }
+    grp.count += 1;
+    grp.sum += Number(r.value);
+  }
+  const aggregatedReadingSummaries = Array.from(readingGroupMap.values()).map((g) => ({
+    ...g,
+    avgValue: g.count > 0 ? g.sum / g.count : null,
+  }));
 
   const byLocalityMap = new Map();
   for (const loc of localities) {
@@ -280,7 +304,7 @@ export const getAdminLocalityComparison = async ({ filters = {} }) => {
     }
   }
 
-  for (const row of readingSummaryRows) {
+  for (const row of aggregatedReadingSummaries) {
     const entry = byLocalityMap.get(Number(row.localityId));
     if (entry) {
       entry.readingSummaries.push({
@@ -632,15 +656,18 @@ export const getGroundTeamAssignments = async ({ requester, filters = {} }) => {
 };
 
 export const getGroundTeamPerformance = async ({ requester }) => {
-  const [completionStats, completedDeliveries, pendingWorkload] = await Promise.all([
-    prisma.$queryRaw`
-      SELECT COUNT(*) AS completedCount,
-             AVG(TIMESTAMPDIFF(SECOND, assigned_at, completed_at)) AS avgSeconds
-      FROM assignments
-      WHERE ground_team_id = ${requester.id}
-        AND task_status = 'COMPLETED'
-        AND completed_at IS NOT NULL
-    `,
+  const [completedAssignmentsList, completedDeliveries, pendingWorkload] = await Promise.all([
+    prisma.assignment.findMany({
+      where: {
+        groundTeamId: requester.id,
+        taskStatus: 'COMPLETED',
+        completedAt: { not: null },
+      },
+      select: {
+        assignedAt: true,
+        completedAt: true,
+      },
+    }),
     prisma.tankerBooking.count({
       where: {
         assignedGroundTeamId: requester.id,
@@ -662,12 +689,24 @@ export const getGroundTeamPerformance = async ({ requester }) => {
     }),
   ]);
 
-  const row = completionStats[0] || { completedCount: 0, avgSeconds: null };
-  const avgSeconds = row.avgSeconds != null ? Number(row.avgSeconds) : null;
+  const completedCount = completedAssignmentsList.length;
+  const avgSeconds =
+    completedCount > 0
+      ? completedAssignmentsList.reduce(
+          (sum, item) =>
+            sum +
+            Math.trunc(
+              (new Date(item.completedAt).getTime() -
+                new Date(item.assignedAt).getTime()) /
+                1000
+            ),
+          0
+        ) / completedCount
+      : null;
 
   return withTimestamp({
     performance: {
-      completedAssignments: Number(row.completedCount || 0),
+      completedAssignments: completedCount,
       averageCompletionSeconds: avgSeconds != null ? Number(avgSeconds.toFixed(2)) : null,
       averageCompletionHours:
         avgSeconds != null ? Number((avgSeconds / 3600).toFixed(2)) : null,
@@ -951,31 +990,27 @@ export const getCitizenLocalityWater = async ({ requester, filters = {} }) => {
     });
   }
 
-  const [locality, latestReadings, activeAlerts] = await Promise.all([
+  const [locality, candidateReadings, activeAlerts] = await Promise.all([
     prisma.locality.findUnique({
       where: { id: requester.localityId },
       select: { id: true, name: true, description: true },
     }),
-    prisma.$queryRaw`
-      SELECT sr.parameter, sr.value, sr.unit, sr.source, sr.recorded_at AS recordedAt
-      FROM sensor_readings sr
-      INNER JOIN sensor_devices sd ON sd.id = sr.device_id
-      INNER JOIN (
-        SELECT sr2.parameter, sr2.unit, sr2.source, MAX(sr2.recorded_at) AS maxRecordedAt
-        FROM sensor_readings sr2
-        INNER JOIN sensor_devices sd2 ON sd2.id = sr2.device_id
-        WHERE sd2.locality_id = ${requester.localityId}
-          AND sd2.is_active = true
-        GROUP BY sr2.parameter, sr2.unit, sr2.source
-      ) latest ON latest.parameter = sr.parameter
-              AND latest.unit = sr.unit
-              AND latest.source = sr.source
-              AND latest.maxRecordedAt = sr.recorded_at
-      WHERE sd.locality_id = ${requester.localityId}
-        AND sd.is_active = true
-      ORDER BY sr.recorded_at DESC
-      LIMIT 20
-    `,
+    prisma.sensorReading.findMany({
+      where: {
+        device: {
+          localityId: requester.localityId,
+          isActive: true,
+        },
+      },
+      select: {
+        parameter: true,
+        value: true,
+        unit: true,
+        source: true,
+        recordedAt: true,
+      },
+      orderBy: [{ recordedAt: 'desc' }, { id: 'desc' }],
+    }),
     prisma.sensorAlert.findMany({
       where: {
         localityId: requester.localityId,
@@ -990,6 +1025,16 @@ export const getCitizenLocalityWater = async ({ requester, filters = {} }) => {
       take: 10,
     }),
   ]);
+
+  const seenIndicatorKeys = new Set();
+  const latestReadings = [];
+  for (const row of candidateReadings) {
+    const key = `${row.parameter}|${row.unit}|${row.source}`;
+    if (seenIndicatorKeys.has(key)) continue;
+    seenIndicatorKeys.add(key);
+    latestReadings.push(row);
+    if (latestReadings.length >= 20) break;
+  }
 
   const formattedIndicators = latestReadings.map((row) => ({
     parameter: row.parameter,

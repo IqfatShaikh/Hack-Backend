@@ -1,5 +1,6 @@
 import { prisma } from '../../config/database.js';
 import { ApiError } from '../../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../../utils/idGenerator.js';
 import { executeAuthorizedVoiceTool } from './voiceTools.service.js';
 
 /**
@@ -198,8 +199,10 @@ export const appendConversationMessage = async ({
     throw ApiError.unauthorized('Voice session has expired or ended');
   }
 
+  const userMsgId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.VOICE_MESSAGES);
   const userMessage = await prisma.voiceMessage.create({
     data: {
+      id: userMsgId,
       conversationId,
       sender: payload.sender,
       inputMode: payload.inputMode,
@@ -218,8 +221,10 @@ export const appendConversationMessage = async ({
       transcript: payload.transcript,
     });
     assistantData = fallback.data;
+    const assistantMsgId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.VOICE_MESSAGES);
     assistantMessage = await prisma.voiceMessage.create({
       data: {
+        id: assistantMsgId,
         conversationId,
         sender: 'ASSISTANT',
         inputMode: 'TEXT',

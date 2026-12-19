@@ -49,51 +49,57 @@ test.before(async () => {
 });
 
 test.after(async () => {
-  if (createdConversationIds.length > 0) {
-    await prisma.voiceConversation.deleteMany({ where: { id: { in: createdConversationIds } } });
-  }
-  if (createdIncidentIds.length > 0) {
-    await prisma.notification.deleteMany({
-      where: {
-        eventType: { in: ['INCIDENT_REPORTED', 'INCIDENT_STATUS_CHANGED', 'ASSIGNMENT_CREATED', 'ASSIGNMENT_UPDATED'] },
-        relatedRecordId: { in: createdIncidentIds },
-      },
-    });
-    const assignments = await prisma.assignment.findMany({
-      where: { incidentId: { in: createdIncidentIds } },
-      select: { id: true },
-    });
-    const assignIds = assignments.map((a) => a.id);
-    if (assignIds.length > 0) {
+  try {
+    if (createdConversationIds.length > 0) {
+      await prisma.voiceMessage.deleteMany({ where: { conversationId: { in: createdConversationIds } } });
+      await prisma.voiceConversation.deleteMany({ where: { id: { in: createdConversationIds } } });
+    }
+    if (createdIncidentIds.length > 0) {
       await prisma.notification.deleteMany({
-        where: { eventType: 'ASSIGNMENT_CREATED', relatedRecordId: { in: assignIds } },
+        where: {
+          eventType: { in: ['INCIDENT_REPORTED', 'INCIDENT_STATUS_CHANGED', 'ASSIGNMENT_CREATED', 'ASSIGNMENT_UPDATED'] },
+          relatedRecordId: { in: createdIncidentIds },
+        },
+      });
+      const assignments = await prisma.assignment.findMany({
+        where: { incidentId: { in: createdIncidentIds } },
+        select: { id: true },
+      });
+      const assignIds = assignments.map((a) => a.id);
+      if (assignIds.length > 0) {
+        await prisma.notification.deleteMany({
+          where: { eventType: 'ASSIGNMENT_CREATED', relatedRecordId: { in: assignIds } },
+        });
+        await prisma.statusHistory.deleteMany({
+          where: { recordType: 'ASSIGNMENT', recordId: { in: assignIds } },
+        });
+      }
+      await prisma.statusHistory.deleteMany({
+        where: { recordType: 'INCIDENT', recordId: { in: createdIncidentIds } },
+      });
+      await prisma.incidentMedia.deleteMany({ where: { incidentId: { in: createdIncidentIds } } });
+      await prisma.assignment.deleteMany({ where: { incidentId: { in: createdIncidentIds } } });
+      await prisma.incident.deleteMany({ where: { id: { in: createdIncidentIds } } });
+    }
+    if (createdBookingIds.length > 0) {
+      await prisma.notification.deleteMany({
+        where: {
+          eventType: { in: ['TANKER_BOOKED', 'TANKER_DISPATCHED', 'TANKER_DELIVERED', 'SYSTEM'] },
+          relatedRecordId: { in: createdBookingIds },
+        },
       });
       await prisma.statusHistory.deleteMany({
-        where: { recordType: 'ASSIGNMENT', recordId: { in: assignIds } },
+        where: { recordType: 'TANKER_BOOKING', recordId: { in: createdBookingIds } },
       });
+      await prisma.tankerBooking.deleteMany({ where: { id: { in: createdBookingIds } } });
     }
-    await prisma.statusHistory.deleteMany({
-      where: { recordType: 'INCIDENT', recordId: { in: createdIncidentIds } },
-    });
-    await prisma.incident.deleteMany({ where: { id: { in: createdIncidentIds } } });
+  } finally {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+    await disconnectDatabase();
   }
-  if (createdBookingIds.length > 0) {
-    await prisma.notification.deleteMany({
-      where: {
-        eventType: { in: ['TANKER_BOOKED', 'TANKER_DISPATCHED', 'TANKER_DELIVERED', 'SYSTEM'] },
-        relatedRecordId: { in: createdBookingIds },
-      },
-    });
-    await prisma.statusHistory.deleteMany({
-      where: { recordType: 'TANKER_BOOKING', recordId: { in: createdBookingIds } },
-    });
-    await prisma.tankerBooking.deleteMany({ where: { id: { in: createdBookingIds } } });
-  }
-
-  if (server) {
-    await new Promise((resolve) => server.close(resolve));
-  }
-  await disconnectDatabase();
 });
 
 test('Voice Assistant (Session, Auth, Realtime Mock & Failure Handling, Hindi/English & Conversation Privacy)', async () => {

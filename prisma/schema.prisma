@@ -1,12 +1,12 @@
 // Prisma Schema for AQUANEX - AI-Powered Water Intelligence & Management Platform
-// Phase 1: Normalized Relational Database Architecture (MySQL)
+// Phase 2: MongoDB Atlas Architecture (Preserving Integer IDs & References)
 
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
-  provider = "mysql"
+  provider = "mongodb"
   url      = env("DATABASE_URL")
 }
 
@@ -15,14 +15,15 @@ datasource db {
 // ============================================================================
 
 enum UserRole {
-  ADMIN
-  LOCALITY_HEAD
-  GROUND_TEAM
   CITIZEN
+  GROUND_TEAM
+  LOCALITY_HEAD
+  ADMIN
 }
 
 enum IncidentCategory {
   PIPE_LEAK
+  PIPE_LEAKAGE
   DAMAGED_PIPELINE
   WATER_CONTAMINATION
   LOW_PRESSURE
@@ -207,41 +208,54 @@ enum StatusRecordType {
 }
 
 // ============================================================================
-// MODELS (12 Normalized Tables)
+// ATOMIC ID SEQUENCE COUNTERS
+// ============================================================================
+
+model Counter {
+  id  String @id @map("_id")
+  seq Int    @default(0)
+
+  @@map("counters")
+}
+
+// ============================================================================
+// CORE & ENHANCEMENT MODELS (18 Collections)
 // ============================================================================
 
 model User {
-  id           Int      @id @default(autoincrement())
-  name         String   @db.VarChar(120)
-  email        String   @unique @db.VarChar(191)
-  passwordHash String   @map("password_hash") @db.VarChar(255)
-  phone        String?  @unique @db.VarChar(20)
+  id           Int      @id @map("_id")
+  name         String
+  email        String   @unique
+  passwordHash String
+  phone        String?
   role         UserRole @default(CITIZEN)
-  localityId   Int?     @map("locality_id")
-  isActive     Boolean  @default(true) @map("is_active")
-  createdAt    DateTime @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt    DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+  localityId   Int?
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
   // Relationships
-  locality              Locality?       @relation("LocalityUsers", fields: [localityId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  headedLocalities      Locality[]      @relation("LocalityHead")
-  reportedIncidents     Incident[]      @relation("IncidentReporter")
-  uploadedMedia         IncidentMedia[] @relation("IncidentMediaUploader")
-  groundTeamAssignments Assignment[]    @relation("AssignmentGroundTeam")
-  assignedTasks         Assignment[]    @relation("AssignmentAssigner")
-  tankerBookings           TankerBooking[] @relation("CitizenTankerBookings")
-  assignedTankerDeliveries TankerBooking[] @relation("GroundTeamTankerDeliveries")
-  notifications            Notification[]  @relation("UserNotifications")
-  createdNotifications     Notification[]  @relation("NotificationCreator")
-  acknowledgedSensorAlerts SensorAlert[]        @relation("SensorAlertAcknowledgedBy")
-  reviewedSensorAlerts     SensorAlert[]        @relation("SensorAlertReviewedBy")
-  statusChanges            StatusHistory[]      @relation("StatusChangedBy")
-  refreshTokens            RefreshToken[]       @relation("UserRefreshTokens")
-  requestedAiAnalyses      AiRiskAnalysis[]     @relation("AiAnalysisRequester")
-  reviewedAiAnalyses       AiRiskAnalysis[]     @relation("AiAnalysisReviewer")
-  publicComplaints         PublicComplaint[]    @relation("CitizenPublicComplaints")
-  voiceConversations       VoiceConversation[]  @relation("UserVoiceConversations")
+  locality                 Locality?           @relation("LocalityUsers", fields: [localityId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  headedLocalities         Locality[]          @relation("LocalityHead")
+  reportedIncidents        Incident[]          @relation("IncidentReporter")
+  uploadedMedia            IncidentMedia[]     @relation("IncidentMediaUploader")
+  groundTeamAssignments    Assignment[]        @relation("AssignmentGroundTeam")
+  assignedTasks            Assignment[]        @relation("AssignmentAssigner")
+  tankerBookings           TankerBooking[]     @relation("CitizenTankerBookings")
+  assignedTankerDeliveries TankerBooking[]     @relation("GroundTeamTankerDeliveries")
+  notifications            Notification[]      @relation("UserNotifications")
+  createdNotifications     Notification[]      @relation("NotificationCreator")
+  acknowledgedSensorAlerts SensorAlert[]       @relation("SensorAlertAcknowledgedBy")
+  reviewedSensorAlerts     SensorAlert[]       @relation("SensorAlertReviewedBy")
+  statusChanges            StatusHistory[]     @relation("StatusChangedBy")
+  refreshTokens            RefreshToken[]      @relation("UserRefreshTokens")
+  requestedAiAnalyses      AiRiskAnalysis[]    @relation("AiAnalysisRequester")
+  reviewedAiAnalyses       AiRiskAnalysis[]    @relation("AiAnalysisReviewer")
+  publicComplaints         PublicComplaint[]   @relation("CitizenPublicComplaints")
+  voiceConversations       VoiceConversation[] @relation("UserVoiceConversations")
 
+  // Note: Uniqueness for nullable `phone` is enforced via MongoDB partial unique index (phone: { $type: "string" })
+  @@index([phone], map: "idx_users_phone")
   @@index([localityId], map: "idx_users_locality_id")
   @@index([role], map: "idx_users_role")
   @@index([isActive], map: "idx_users_is_active")
@@ -249,17 +263,17 @@ model User {
 }
 
 model Locality {
-  id             Int      @id @default(autoincrement())
-  name           String   @unique @db.VarChar(120)
-  description    String?  @db.Text
-  localityHeadId Int?     @map("locality_head_id")
-  createdAt      DateTime @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt      DateTime @updatedAt @map("updated_at") @db.DateTime(3)
+  id             Int      @id @map("_id")
+  name           String   @unique
+  description    String?
+  localityHeadId Int?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
   // Relationships
-  localityHead    User?            @relation("LocalityHead", fields: [localityHeadId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  users           User[]           @relation("LocalityUsers")
-  incidents       Incident[]
+  localityHead     User?             @relation("LocalityHead", fields: [localityHeadId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users            User[]            @relation("LocalityUsers")
+  incidents        Incident[]
   sensorDevices    SensorDevice[]
   sensorAlerts     SensorAlert[]
   tankerResources  TankerResource[]
@@ -271,33 +285,33 @@ model Locality {
 }
 
 model Incident {
-  id             Int              @id @default(autoincrement())
-  reporterId     Int              @map("reporter_id")
-  localityId     Int              @map("locality_id")
+  id             Int              @id @map("_id")
+  reporterId     Int
+  localityId     Int
   category       IncidentCategory
-  description    String           @db.Text
-  latitude       Decimal          @db.Decimal(10, 7)
-  longitude      Decimal          @db.Decimal(10, 7)
-  address        String           @db.VarChar(255)
-  locationSource LocationSource   @default(GPS) @map("location_source")
+  description    String
+  latitude       Float
+  longitude      Float
+  address        String
+  locationSource LocationSource   @default(GPS)
   source         IncidentSource   @default(CITIZEN_APP)
   priority       IncidentPriority @default(MEDIUM)
   status         IncidentStatus   @default(SUBMITTED)
-  internalNotes  String?          @map("internal_notes") @db.Text
-  duplicateOfId  Int?             @map("duplicate_of_id")
-  createdAt      DateTime         @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt      DateTime         @updatedAt @map("updated_at") @db.DateTime(3)
+  internalNotes  String?
+  duplicateOfId  Int?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
 
   // Relationships
-  reporter    User            @relation("IncidentReporter", fields: [reporterId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  locality    Locality        @relation(fields: [localityId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  duplicateOf Incident?       @relation("DuplicateIncident", fields: [duplicateOfId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  duplicates       Incident[]       @relation("DuplicateIncident")
+  reporter         User              @relation("IncidentReporter", fields: [reporterId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  locality         Locality          @relation(fields: [localityId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  duplicateOf      Incident?         @relation("DuplicateIncident", fields: [duplicateOfId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  duplicates       Incident[]        @relation("DuplicateIncident")
   media            IncidentMedia[]
   assignments      Assignment[]
   aiAnalyses       AiRiskAnalysis[]
   publicComplaints PublicComplaint[]
-  suggestedAlerts  SensorAlert[]    @relation("AlertSuggestedIncident")
+  suggestedAlerts  SensorAlert[]     @relation("AlertSuggestedIncident")
 
   @@index([localityId, status], map: "idx_incidents_locality_status")
   @@index([reporterId], map: "idx_incidents_reporter_id")
@@ -308,20 +322,20 @@ model Incident {
 }
 
 model IncidentMedia {
-  id            Int       @id @default(autoincrement())
-  incidentId    Int       @map("incident_id")
-  mediaUrl      String    @map("media_url") @db.VarChar(500)
-  publicId      String?   @map("public_id") @db.VarChar(255)
-  mediaType     MediaType @default(IMAGE) @map("media_type")
-  mimeType      String?   @map("mime_type") @db.VarChar(100)
-  fileSizeBytes Int?      @map("file_size_bytes")
-  evidenceStage String?   @map("evidence_stage") @db.VarChar(40)
-  uploadedById  Int?      @map("uploaded_by_id")
-  createdAt     DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  id            Int       @id @map("_id")
+  incidentId    Int
+  mediaUrl      String
+  publicId      String?
+  mediaType     MediaType @default(IMAGE)
+  mimeType      String?
+  fileSizeBytes Int?
+  evidenceStage String?
+  uploadedById  Int?
+  createdAt     DateTime  @default(now())
 
   // Relationships
-  incident   Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  uploadedBy User?    @relation("IncidentMediaUploader", fields: [uploadedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  incident   Incident @relation(fields: [incidentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  uploadedBy User?    @relation("IncidentMediaUploader", fields: [uploadedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([incidentId], map: "idx_incident_media_incident_id")
   @@index([uploadedById], map: "idx_incident_media_uploaded_by")
@@ -329,25 +343,25 @@ model IncidentMedia {
 }
 
 model SensorDevice {
-  id                 Int                @id @default(autoincrement())
-  deviceName         String             @map("device_name") @db.VarChar(120)
-  deviceTokenHash    String             @unique @map("device_token_hash") @db.VarChar(255)
-  assetId            String             @unique @map("asset_id") @db.VarChar(80)
-  localityId         Int                @map("locality_id")
-  sensorType         SensorType         @default(MULTI_PARAMETER) @map("sensor_type")
-  deviceStatus       SensorDeviceStatus @default(ACTIVE) @map("device_status")
-  latitude           Decimal            @db.Decimal(10, 7)
-  longitude          Decimal            @db.Decimal(10, 7)
-  defaultUnit        String?            @map("default_unit") @db.VarChar(30)
-  tankHeightCm       Decimal?           @map("tank_height_cm") @db.Decimal(10, 2)
-  tankCapacityLiters Decimal?           @map("tank_capacity_liters") @db.Decimal(12, 2)
-  lastSeenAt         DateTime?          @map("last_seen_at") @db.DateTime(3)
-  isActive           Boolean            @default(true) @map("is_active")
-  createdAt          DateTime           @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt          DateTime           @updatedAt @map("updated_at") @db.DateTime(3)
+  id                 Int                @id @map("_id")
+  deviceName         String
+  deviceTokenHash    String             @unique
+  assetId            String             @unique
+  localityId         Int
+  sensorType         SensorType         @default(MULTI_PARAMETER)
+  deviceStatus       SensorDeviceStatus @default(ACTIVE)
+  latitude           Float
+  longitude          Float
+  defaultUnit        String?
+  tankHeightCm       Float?
+  tankCapacityLiters Float?
+  lastSeenAt         DateTime?
+  isActive           Boolean            @default(true)
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
 
   // Relationships
-  locality   Locality          @relation(fields: [localityId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  locality   Locality          @relation(fields: [localityId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   readings   SensorReading[]
   thresholds SensorThreshold[]
   alerts     SensorAlert[]
@@ -359,42 +373,44 @@ model SensorDevice {
 }
 
 model SensorReading {
-  id             Int             @id @default(autoincrement())
-  deviceId       Int             @map("device_id")
+  id             Int             @id @map("_id")
+  deviceId       Int
   parameter      SensorParameter
-  value          Decimal         @db.Decimal(12, 4)
-  unit           String          @db.VarChar(30)
-  recordedAt     DateTime        @map("recorded_at") @db.DateTime(3)
-  receivedAt     DateTime        @default(now()) @map("received_at") @db.DateTime(3)
+  value          Float
+  unit           String
+  recordedAt     DateTime
+  receivedAt     DateTime        @default(now())
   source         ReadingSource   @default(MQTT)
-  idempotencyKey String?         @unique @map("idempotency_key") @db.VarChar(100)
+  idempotencyKey String?
 
   // Relationships
-  device SensorDevice  @relation(fields: [deviceId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  device SensorDevice  @relation(fields: [deviceId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   alerts SensorAlert[] @relation("AlertLatestReading")
 
+  // Note: Uniqueness for nullable `idempotencyKey` is enforced via MongoDB partial unique index (idempotencyKey: { $type: "string" })
+  @@index([idempotencyKey], map: "idx_sensor_readings_idempotency")
   @@index([deviceId, parameter, recordedAt], map: "idx_sensor_readings_device_param_time")
   @@index([recordedAt], map: "idx_sensor_readings_recorded_at")
   @@map("sensor_readings")
 }
 
 model SensorThreshold {
-  id                Int             @id @default(autoincrement())
-  deviceId          Int             @map("device_id")
+  id                Int             @id @map("_id")
+  deviceId          Int
   parameter         SensorParameter
-  unit              String          @db.VarChar(30)
-  minWarning        Decimal?        @map("min_warning") @db.Decimal(12, 4)
-  maxWarning        Decimal?        @map("max_warning") @db.Decimal(12, 4)
-  minCritical       Decimal?        @map("min_critical") @db.Decimal(12, 4)
-  maxCritical       Decimal?        @map("max_critical") @db.Decimal(12, 4)
-  maxDelta          Decimal?        @map("max_delta") @db.Decimal(12, 4)
-  continuousMinutes Int?            @map("continuous_minutes")
-  isActive          Boolean         @default(true) @map("is_active")
-  createdAt         DateTime        @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt         DateTime        @updatedAt @map("updated_at") @db.DateTime(3)
+  unit              String
+  minWarning        Float?
+  maxWarning        Float?
+  minCritical       Float?
+  maxCritical       Float?
+  maxDelta          Float?
+  continuousMinutes Int?
+  isActive          Boolean         @default(true)
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
 
   // Relationships
-  device SensorDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  device SensorDevice @relation(fields: [deviceId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@unique([deviceId, parameter], map: "uq_sensor_thresholds_device_param")
   @@index([deviceId, isActive], map: "idx_sensor_thresholds_device_active")
@@ -402,40 +418,40 @@ model SensorThreshold {
 }
 
 model SensorAlert {
-  id               Int                 @id @default(autoincrement())
-  deviceId         Int                 @map("device_id")
-  localityId       Int                 @map("locality_id")
-  parameter        SensorParameter
-  latestReadingId  Int?                @map("latest_reading_id")
-  severity         SensorAlertSeverity
-  status           SensorAlertStatus   @default(ACTIVE)
-  title            String              @db.VarChar(180)
-  message          String              @db.Text
-  observedValue    Decimal             @map("observed_value") @db.Decimal(12, 4)
-  thresholdValue   Decimal             @map("threshold_value") @db.Decimal(12, 4)
-  unit             String              @db.VarChar(30)
-  occurrenceCount  Int                 @default(1) @map("occurrence_count")
-  firstDetectedAt  DateTime            @map("first_detected_at") @db.DateTime(3)
-  lastDetectedAt   DateTime            @map("last_detected_at") @db.DateTime(3)
-  acknowledgedById    Int?                @map("acknowledged_by_id")
-  acknowledgedAt      DateTime?           @map("acknowledged_at") @db.DateTime(3)
-  resolvedAt          DateTime?           @map("resolved_at") @db.DateTime(3)
-  anomalyType         String?             @map("anomaly_type") @db.VarChar(60)
-  humanReviewStatus   String?             @map("human_review_status") @db.VarChar(40)
-  reviewedById        Int?                @map("reviewed_by_id")
-  reviewNote          String?             @map("review_note") @db.Text
-  reviewedAt          DateTime?           @map("reviewed_at") @db.DateTime(3)
-  suggestedIncidentId Int?                @map("suggested_incident_id")
-  createdAt           DateTime            @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt           DateTime            @updatedAt @map("updated_at") @db.DateTime(3)
+  id                  Int                 @id @map("_id")
+  deviceId            Int
+  localityId          Int
+  parameter           SensorParameter
+  latestReadingId     Int?
+  severity            SensorAlertSeverity
+  status              SensorAlertStatus   @default(ACTIVE)
+  title               String
+  message             String
+  observedValue       Float
+  thresholdValue      Float
+  unit                String
+  occurrenceCount     Int                 @default(1)
+  firstDetectedAt     DateTime
+  lastDetectedAt      DateTime
+  acknowledgedById    Int?
+  acknowledgedAt      DateTime?
+  resolvedAt          DateTime?
+  anomalyType         String?
+  humanReviewStatus   String?
+  reviewedById        Int?
+  reviewNote          String?
+  reviewedAt          DateTime?
+  suggestedIncidentId Int?
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
 
   // Relationships
-  device            SensorDevice     @relation(fields: [deviceId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  locality          Locality         @relation(fields: [localityId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  latestReading     SensorReading?   @relation("AlertLatestReading", fields: [latestReadingId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  acknowledgedBy    User?            @relation("SensorAlertAcknowledgedBy", fields: [acknowledgedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  reviewedBy        User?            @relation("SensorAlertReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  suggestedIncident Incident?        @relation("AlertSuggestedIncident", fields: [suggestedIncidentId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  device            SensorDevice     @relation(fields: [deviceId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  locality          Locality         @relation(fields: [localityId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  latestReading     SensorReading?   @relation("AlertLatestReading", fields: [latestReadingId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  acknowledgedBy    User?            @relation("SensorAlertAcknowledgedBy", fields: [acknowledgedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reviewedBy        User?            @relation("SensorAlertReviewedBy", fields: [reviewedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  suggestedIncident Incident?        @relation("AlertSuggestedIncident", fields: [suggestedIncidentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   aiAnalyses        AiRiskAnalysis[]
 
   @@index([deviceId, parameter, status], map: "idx_sensor_alerts_device_param_status")
@@ -448,21 +464,21 @@ model SensorAlert {
 }
 
 model Assignment {
-  id              Int              @id @default(autoincrement())
-  incidentId      Int              @map("incident_id")
-  groundTeamId    Int              @map("ground_team_id")
-  assignedBy      Int              @map("assigned_by")
-  taskStatus      AssignmentStatus @default(ASSIGNED) @map("task_status")
-  inspectionNotes String?          @map("inspection_notes") @db.Text
-  repairSummary   String?          @map("repair_summary") @db.Text
-  inspectedAt     DateTime?        @map("inspected_at") @db.DateTime(3)
-  assignedAt      DateTime         @default(now()) @map("assigned_at") @db.DateTime(3)
-  completedAt     DateTime?        @map("completed_at") @db.DateTime(3)
+  id              Int              @id @map("_id")
+  incidentId      Int
+  groundTeamId    Int
+  assignedBy      Int
+  taskStatus      AssignmentStatus @default(ASSIGNED)
+  inspectionNotes String?
+  repairSummary   String?
+  inspectedAt     DateTime?
+  assignedAt      DateTime         @default(now())
+  completedAt     DateTime?
 
   // Relationships
-  incident   Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  groundTeam User     @relation("AssignmentGroundTeam", fields: [groundTeamId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  assigner   User     @relation("AssignmentAssigner", fields: [assignedBy], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  incident   Incident @relation(fields: [incidentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  groundTeam User     @relation("AssignmentGroundTeam", fields: [groundTeamId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  assigner   User     @relation("AssignmentAssigner", fields: [assignedBy], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([incidentId], map: "idx_assignments_incident_id")
   @@index([groundTeamId, taskStatus], map: "idx_assignments_team_status")
@@ -471,17 +487,17 @@ model Assignment {
 }
 
 model TankerResource {
-  id                 Int                @id @default(autoincrement())
-  tankerName         String             @unique @map("tanker_name") @db.VarChar(120)
-  capacity           Decimal            @db.Decimal(10, 2)
-  tankerType         TankerType         @default(POTABLE) @map("tanker_type")
-  localityId         Int                @map("locality_id")
-  availabilityStatus TankerAvailability @default(AVAILABLE) @map("availability_status")
-  createdAt          DateTime           @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt          DateTime           @updatedAt @map("updated_at") @db.DateTime(3)
+  id                 Int                @id @map("_id")
+  tankerName         String             @unique
+  capacity           Float
+  tankerType         TankerType         @default(POTABLE)
+  localityId         Int
+  availabilityStatus TankerAvailability @default(AVAILABLE)
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
 
   // Relationships
-  locality Locality        @relation(fields: [localityId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  locality Locality        @relation(fields: [localityId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   bookings TankerBooking[]
 
   @@index([localityId, availabilityStatus], map: "idx_tanker_resources_locality_status")
@@ -489,27 +505,27 @@ model TankerResource {
 }
 
 model TankerBooking {
-  id                Int                 @id @default(autoincrement())
-  citizenId         Int                 @map("citizen_id")
-  localityId        Int                 @map("locality_id")
-  deliveryAddress   String              @map("delivery_address") @db.VarChar(255)
-  latitude          Decimal             @db.Decimal(10, 7)
-  longitude         Decimal             @db.Decimal(10, 7)
-  requestedDate     DateTime            @map("requested_date") @db.Date
-  requestedTime     DateTime            @map("requested_time") @db.Time(0)
-  quantity          Decimal             @db.Decimal(10, 2)
-  reason            String              @db.Text
+  id                   Int                 @id @map("_id")
+  citizenId            Int
+  localityId           Int
+  deliveryAddress      String
+  latitude             Float
+  longitude            Float
+  requestedDate        DateTime
+  requestedTime        DateTime
+  quantity             Float
+  reason               String
   status               TankerBookingStatus @default(PENDING)
-  allocatedTankerId    Int?                @map("allocated_tanker_id")
-  assignedGroundTeamId Int?                @map("assigned_ground_team_id")
-  createdAt            DateTime            @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt            DateTime            @updatedAt @map("updated_at") @db.DateTime(3)
+  allocatedTankerId    Int?
+  assignedGroundTeamId Int?
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
 
   // Relationships
-  citizen            User            @relation("CitizenTankerBookings", fields: [citizenId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  locality           Locality        @relation(fields: [localityId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  allocatedTanker    TankerResource? @relation(fields: [allocatedTankerId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  assignedGroundTeam User?           @relation("GroundTeamTankerDeliveries", fields: [assignedGroundTeamId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  citizen            User            @relation("CitizenTankerBookings", fields: [citizenId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  locality           Locality        @relation(fields: [localityId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  allocatedTanker    TankerResource? @relation(fields: [allocatedTankerId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  assignedGroundTeam User?           @relation("GroundTeamTankerDeliveries", fields: [assignedGroundTeamId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([citizenId, status], map: "idx_tanker_bookings_citizen_status")
   @@index([localityId, requestedDate, status], map: "idx_tanker_bookings_locality_date_status")
@@ -519,21 +535,21 @@ model TankerBooking {
 }
 
 model Notification {
-  id              Int                   @id @default(autoincrement())
-  recipientId     Int                   @map("recipient_id")
-  title           String                @db.VarChar(180)
-  message         String                @db.Text
-  eventType       NotificationEventType @map("event_type")
-  relatedRecordId Int?                  @map("related_record_id")
-  announcementKey String?               @map("announcement_key") @db.VarChar(64)
-  createdById     Int?                  @map("created_by_id")
-  isRead          Boolean               @default(false) @map("is_read")
-  archivedAt      DateTime?             @map("archived_at") @db.DateTime(3)
-  createdAt       DateTime              @default(now()) @map("created_at") @db.DateTime(3)
+  id              Int                   @id @map("_id")
+  recipientId     Int
+  title           String
+  message         String
+  eventType       NotificationEventType
+  relatedRecordId Int?
+  announcementKey String?
+  createdById     Int?
+  isRead          Boolean               @default(false)
+  archivedAt      DateTime?
+  createdAt       DateTime              @default(now())
 
   // Relationships
-  recipient User  @relation("UserNotifications", fields: [recipientId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  createdBy User? @relation("NotificationCreator", fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  recipient User  @relation("UserNotifications", fields: [recipientId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdBy User? @relation("NotificationCreator", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([recipientId, isRead, createdAt], map: "idx_notifications_recipient_read_time")
   @@index([recipientId, archivedAt, isRead, createdAt], map: "idx_notifications_recipient_archive_read_time")
@@ -543,17 +559,17 @@ model Notification {
 }
 
 model StatusHistory {
-  id         Int              @id @default(autoincrement())
-  recordType StatusRecordType @map("record_type")
-  recordId   Int              @map("record_id")
-  oldStatus  String?          @map("old_status") @db.VarChar(60)
-  newStatus  String           @map("new_status") @db.VarChar(60)
-  changedBy  Int              @map("changed_by")
-  note       String?          @db.Text
-  createdAt  DateTime         @default(now()) @map("created_at") @db.DateTime(3)
+  id         Int              @id @map("_id")
+  recordType StatusRecordType
+  recordId   Int
+  oldStatus  String?
+  newStatus  String
+  changedBy  Int
+  note       String?
+  createdAt  DateTime         @default(now())
 
   // Relationships
-  changer User @relation("StatusChangedBy", fields: [changedBy], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  changer User @relation("StatusChangedBy", fields: [changedBy], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([recordType, recordId, createdAt], map: "idx_status_history_record_time")
   @@index([changedBy], map: "idx_status_history_changed_by")
@@ -561,56 +577,52 @@ model StatusHistory {
 }
 
 model RefreshToken {
-  id        Int       @id @default(autoincrement())
-  userId    Int       @map("user_id")
-  tokenHash String    @unique @map("token_hash") @db.VarChar(255)
-  userAgent String?   @map("user_agent") @db.VarChar(255)
-  ipAddress String?   @map("ip_address") @db.VarChar(45)
-  expiresAt DateTime  @map("expires_at") @db.DateTime(3)
-  revokedAt DateTime? @map("revoked_at") @db.DateTime(3)
-  createdAt DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  id        Int       @id @map("_id")
+  userId    Int
+  tokenHash String    @unique
+  userAgent String?
+  ipAddress String?
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
 
   // Relationships
-  user User @relation("UserRefreshTokens", fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user User @relation("UserRefreshTokens", fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([userId, revokedAt], map: "idx_refresh_tokens_user_revoked")
   @@index([expiresAt], map: "idx_refresh_tokens_expires_at")
   @@map("refresh_tokens")
 }
 
-// ============================================================================
-// ADDITIVE ENHANCEMENT MODELS (Milestones 1, 2, 6 & 7)
-// ============================================================================
-
 model AiRiskAnalysis {
-  id                Int               @id @default(autoincrement())
-  analysisScope     AiAnalysisScope   @default(INCIDENT) @map("analysis_scope")
-  incidentId        Int?              @map("incident_id")
-  sensorDeviceId    Int?              @map("sensor_device_id")
-  sensorAlertId     Int?              @map("sensor_alert_id")
-  requestedById     Int?              @map("requested_by_id")
-  suggestedCategory IncidentCategory? @map("suggested_category")
-  riskScore         Int               @map("risk_score")
-  riskLevel         AiRiskLevel       @map("risk_level")
-  suggestedPriority String            @map("suggested_priority") @db.VarChar(30)
-  summary           String            @db.Text
-  recommendation    String            @db.Text
-  supportingContext Json?             @map("supporting_context")
-  modelName         String            @map("model_name") @db.VarChar(80)
-  providerStatus    String            @map("provider_status") @db.VarChar(40)
-  reviewStatus      AiReviewStatus    @default(PENDING) @map("review_status")
-  reviewedById      Int?              @map("reviewed_by_id")
-  reviewNote        String?           @map("review_note") @db.Text
-  reviewedAt        DateTime?         @map("reviewed_at") @db.DateTime(3)
-  createdAt         DateTime          @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt         DateTime          @updatedAt @map("updated_at") @db.DateTime(3)
+  id                Int               @id @map("_id")
+  analysisScope     AiAnalysisScope   @default(INCIDENT)
+  incidentId        Int?
+  sensorDeviceId    Int?
+  sensorAlertId     Int?
+  requestedById     Int?
+  suggestedCategory IncidentCategory?
+  riskScore         Int
+  riskLevel         AiRiskLevel
+  suggestedPriority String
+  summary           String
+  recommendation    String
+  supportingContext Json?
+  modelName         String
+  providerStatus    String
+  reviewStatus      AiReviewStatus    @default(PENDING)
+  reviewedById      Int?
+  reviewNote        String?
+  reviewedAt        DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
 
   // Relationships
-  incident     Incident?     @relation(fields: [incidentId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  sensorDevice SensorDevice? @relation(fields: [sensorDeviceId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  sensorAlert  SensorAlert?  @relation(fields: [sensorAlertId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  requestedBy  User?         @relation("AiAnalysisRequester", fields: [requestedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  reviewedBy   User?         @relation("AiAnalysisReviewer", fields: [reviewedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  incident     Incident?     @relation(fields: [incidentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  sensorDevice SensorDevice? @relation(fields: [sensorDeviceId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  sensorAlert  SensorAlert?  @relation(fields: [sensorAlertId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  requestedBy  User?         @relation("AiAnalysisRequester", fields: [requestedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reviewedBy   User?         @relation("AiAnalysisReviewer", fields: [reviewedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([incidentId, createdAt], map: "idx_ai_analyses_incident_time")
   @@index([sensorDeviceId, createdAt], map: "idx_ai_analyses_sensor_time")
@@ -619,27 +631,28 @@ model AiRiskAnalysis {
 }
 
 model PublicComplaint {
-  id                      Int                   @id @default(autoincrement())
-  incidentId              Int?                  @map("incident_id")
-  citizenId               Int                   @map("citizen_id")
-  localityId              Int?                  @map("locality_id")
-  authorityCode           String                @map("authority_code") @db.VarChar(60)
-  authorityName           String                @map("authority_name") @db.VarChar(180)
-  officialChannelUrl      String                @map("official_channel_url") @db.VarChar(500)
-  externalReferenceNumber String?               @map("external_reference_number") @db.VarChar(120)
-  submissionStatus        PublicComplaintStatus @default(NOT_SUBMITTED) @map("submission_status")
-  submittedAt             DateTime?             @map("submitted_at") @db.DateTime(3)
-  lastFollowUpAt          DateTime?             @map("last_follow_up_at") @db.DateTime(3)
-  remarks                 String?               @db.Text
-  createdAt               DateTime              @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt               DateTime              @updatedAt @map("updated_at") @db.DateTime(3)
+  id                      Int                   @id @map("_id")
+  incidentId              Int?
+  citizenId               Int
+  localityId              Int?
+  authorityCode           String
+  authorityName           String
+  officialChannelUrl      String
+  externalReferenceNumber String?
+  submissionStatus        PublicComplaintStatus @default(NOT_SUBMITTED)
+  submittedAt             DateTime?
+  lastFollowUpAt          DateTime?
+  remarks                 String?
+  createdAt               DateTime              @default(now())
+  updatedAt               DateTime              @updatedAt
 
   // Relationships
-  incident Incident? @relation(fields: [incidentId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  citizen  User      @relation("CitizenPublicComplaints", fields: [citizenId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  locality Locality? @relation(fields: [localityId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  incident Incident? @relation(fields: [incidentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  citizen  User      @relation("CitizenPublicComplaints", fields: [citizenId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  locality Locality? @relation(fields: [localityId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
-  @@unique([authorityCode, externalReferenceNumber], map: "uq_public_complaints_authority_ref")
+  // Note: Uniqueness for nullable `(authorityCode, externalReferenceNumber)` is enforced via MongoDB partial unique index
+  @@index([authorityCode, externalReferenceNumber], map: "idx_public_complaints_authority_ref")
   @@index([citizenId, submissionStatus], map: "idx_public_complaints_citizen_status")
   @@index([incidentId], map: "idx_public_complaints_incident")
   @@index([localityId], map: "idx_public_complaints_locality")
@@ -647,21 +660,21 @@ model PublicComplaint {
 }
 
 model VoiceConversation {
-  id             Int                     @id @default(autoincrement())
-  sessionTokenId String                  @unique @map("session_token_id") @db.VarChar(80)
-  userId         Int                     @map("user_id")
-  userRole       UserRole                @map("user_role")
-  localityId     Int?                    @map("locality_id")
-  language       String                  @default("en") @db.VarChar(16)
+  id             Int                     @id @map("_id")
+  sessionTokenId String                  @unique
+  userId         Int
+  userRole       UserRole
+  localityId     Int?
+  language       String                  @default("en")
   status         VoiceConversationStatus @default(ACTIVE)
-  startedAt      DateTime                @default(now()) @map("started_at") @db.DateTime(3)
-  endedAt        DateTime?               @map("ended_at") @db.DateTime(3)
-  expiresAt      DateTime                @map("expires_at") @db.DateTime(3)
-  createdAt      DateTime                @default(now()) @map("created_at") @db.DateTime(3)
-  updatedAt      DateTime                @updatedAt @map("updated_at") @db.DateTime(3)
+  startedAt      DateTime                @default(now())
+  endedAt        DateTime?
+  expiresAt      DateTime
+  createdAt      DateTime                @default(now())
+  updatedAt      DateTime                @updatedAt
 
   // Relationships
-  user     User           @relation("UserVoiceConversations", fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user     User           @relation("UserVoiceConversations", fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   messages VoiceMessage[]
 
   @@index([userId, status, createdAt], map: "idx_voice_conv_user_status_time")
@@ -669,17 +682,17 @@ model VoiceConversation {
 }
 
 model VoiceMessage {
-  id             Int                @id @default(autoincrement())
-  conversationId Int                @map("conversation_id")
+  id             Int                @id @map("_id")
+  conversationId Int
   sender         VoiceMessageSender
-  inputMode      String             @default("VOICE") @map("input_mode") @db.VarChar(20)
-  transcript     String             @db.Text
-  toolName       String?            @map("tool_name") @db.VarChar(80)
-  toolStatus     String?            @map("tool_status") @db.VarChar(40)
-  createdAt      DateTime           @default(now()) @map("created_at") @db.DateTime(3)
+  inputMode      String             @default("VOICE")
+  transcript     String
+  toolName       String?
+  toolStatus     String?
+  createdAt      DateTime           @default(now())
 
   // Relationships
-  conversation VoiceConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  conversation VoiceConversation @relation(fields: [conversationId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([conversationId, createdAt], map: "idx_voice_msg_conv_time")
   @@map("voice_messages")

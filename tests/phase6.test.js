@@ -5,6 +5,7 @@ process.env.NODE_ENV = 'test';
 
 const { default: app } = await import('../src/app.js');
 const { prisma, connectDatabase, disconnectDatabase } = await import('../src/config/database.js');
+const { COUNTER_COLLECTIONS, allocateSequenceIds, getNextSequenceId } = await import('../src/utils/idGenerator.js');
 
 let server;
 let baseUrl;
@@ -92,6 +93,12 @@ test.after(async () => {
       },
     });
 
+    await prisma.incidentMedia.deleteMany({
+      where: { incidentId: { in: createdIncidentIds } },
+    });
+    await prisma.assignment.deleteMany({
+      where: { incidentId: { in: createdIncidentIds } },
+    });
     await prisma.incident.deleteMany({
       where: { id: { in: createdIncidentIds } },
     });
@@ -135,43 +142,56 @@ test('Phase 6 (1-21): Listing, pagination, filtering, search, unread counts, rea
   const tag = `P6TAG-${Date.now()}`;
 
   // Seed isolated notifications for Ananya & Karthik
+  const [nId1, nId2, nId3, kId1] = await allocateSequenceIds(
+    prisma,
+    COUNTER_COLLECTIONS.NOTIFICATIONS,
+    4
+  );
   const n1 = await prisma.notification.create({
     data: {
+      id: nId1,
       recipientId: ananya.user.id,
       title: `${tag} First Incident Alert`,
       message: 'Pipeline leak reported in your area.',
       eventType: 'INCIDENT_REPORTED',
       isRead: false,
+      archivedAt: null,
       createdAt: new Date(Date.now() - 60_000),
     },
   });
   const n2 = await prisma.notification.create({
     data: {
+      id: nId2,
       recipientId: ananya.user.id,
       title: `${tag} Tanker Update`,
       message: 'Your water tanker is dispatched.',
       eventType: 'TANKER_DISPATCHED',
       isRead: false,
+      archivedAt: null,
       createdAt: new Date(Date.now() - 30_000),
     },
   });
   const n3 = await prisma.notification.create({
     data: {
+      id: nId3,
       recipientId: ananya.user.id,
       title: `${tag} Resolved Alert`,
       message: 'Incident resolved cleanly.',
       eventType: 'INCIDENT_STATUS_CHANGED',
       isRead: true,
+      archivedAt: null,
       createdAt: new Date(),
     },
   });
   const k1 = await prisma.notification.create({
     data: {
+      id: kId1,
       recipientId: karthik.user.id,
       title: `${tag} Karthik Private`,
       message: 'Private notification for Karthik only.',
       eventType: 'TANKER_BOOKED',
       isRead: false,
+      archivedAt: null,
     },
   });
   createdNotificationIds.push(n1.id, n2.id, n3.id, k1.id);
@@ -440,13 +460,16 @@ test('Phase 6 (20, 22-38): Admin announcements, audience targeting, preview, iso
   createdAnnouncementKeys.push(locAnn.body.data.announcement.announcementKey);
 
   // 36-37. Create private operational SYSTEM notification (announcementKey = null) & ensure it NEVER leaks into announcement history
+  const privateNotifId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.NOTIFICATIONS);
   const privateSystemNotif = await prisma.notification.create({
     data: {
+      id: privateNotifId,
       recipientId: citizen.user.id,
       title: 'Private Booking Rejection #999',
       message: 'Private operational rejection message.',
       eventType: 'SYSTEM',
       announcementKey: null,
+      archivedAt: null,
     },
   });
   createdNotificationIds.push(privateSystemNotif.id);

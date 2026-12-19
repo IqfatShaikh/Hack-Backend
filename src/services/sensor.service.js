@@ -12,6 +12,12 @@ import {
   hashDeviceToken,
 } from '../middlewares/deviceAuth.middleware.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
+import {
+  toCoordinateFloat,
+  toQuantityFloat,
+  toReadingFloat,
+} from '../utils/numericPrecision.js';
 
 const getPermittedLocalityIds = (user) => {
   const ids = new Set(user.headedLocalityIds || []);
@@ -109,9 +115,11 @@ export const registerSensor = async (payload) => {
   const rawToken = generateDeviceToken();
   const deviceTokenHash = hashDeviceToken(rawToken);
   const isActive = payload.deviceStatus === SENSOR_DEVICE_STATUS.ACTIVE;
+  const sensorId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.SENSOR_DEVICES);
 
   const sensor = await prisma.sensorDevice.create({
     data: {
+      id: sensorId,
       deviceName: payload.deviceName,
       assetId: payload.assetId,
       deviceTokenHash,
@@ -119,14 +127,14 @@ export const registerSensor = async (payload) => {
       sensorType: payload.sensorType,
       deviceStatus: payload.deviceStatus,
       isActive,
-      latitude: Number(payload.latitude).toFixed(7),
-      longitude: Number(payload.longitude).toFixed(7),
+      latitude: toCoordinateFloat(payload.latitude),
+      longitude: toCoordinateFloat(payload.longitude),
       defaultUnit: payload.defaultUnit ?? null,
       tankHeightCm:
-        payload.tankHeightCm != null ? Number(payload.tankHeightCm).toFixed(2) : null,
+        payload.tankHeightCm != null ? toQuantityFloat(payload.tankHeightCm) : null,
       tankCapacityLiters:
         payload.tankCapacityLiters != null
-          ? Number(payload.tankCapacityLiters).toFixed(2)
+          ? toQuantityFloat(payload.tankCapacityLiters)
           : null,
     },
     select: SENSOR_SAFE_SELECT,
@@ -155,8 +163,8 @@ export const listSensors = async ({ requester, filters }) => {
   }
   if (filters.search) {
     where.OR = [
-      { deviceName: { contains: filters.search } },
-      { assetId: { contains: filters.search } },
+      { deviceName: { contains: filters.search, mode: 'insensitive' } },
+      { assetId: { contains: filters.search, mode: 'insensitive' } },
     ];
   }
 
@@ -242,17 +250,17 @@ export const updateSensor = async ({ sensorId, payload }) => {
       ...(payload.localityId !== undefined ? { localityId: payload.localityId } : {}),
       ...(payload.sensorType !== undefined ? { sensorType: payload.sensorType } : {}),
       ...(payload.latitude !== undefined
-        ? { latitude: Number(payload.latitude).toFixed(7) }
+        ? { latitude: toCoordinateFloat(payload.latitude) }
         : {}),
       ...(payload.longitude !== undefined
-        ? { longitude: Number(payload.longitude).toFixed(7) }
+        ? { longitude: toCoordinateFloat(payload.longitude) }
         : {}),
       ...(payload.defaultUnit !== undefined ? { defaultUnit: payload.defaultUnit } : {}),
       ...(payload.tankHeightCm !== undefined
         ? {
             tankHeightCm:
               payload.tankHeightCm != null
-                ? Number(payload.tankHeightCm).toFixed(2)
+                ? toQuantityFloat(payload.tankHeightCm)
                 : null,
           }
         : {}),
@@ -260,7 +268,7 @@ export const updateSensor = async ({ sensorId, payload }) => {
         ? {
             tankCapacityLiters:
               payload.tankCapacityLiters != null
-                ? Number(payload.tankCapacityLiters).toFixed(2)
+                ? toQuantityFloat(payload.tankCapacityLiters)
                 : null,
           }
         : {}),
@@ -344,6 +352,43 @@ export const upsertSensorThreshold = async ({ sensorId, payload }) => {
     );
   }
 
+  const existingThreshold = await prisma.sensorThreshold.findUnique({
+    where: {
+      deviceId_parameter: {
+        deviceId: sensorId,
+        parameter: payload.parameter,
+      },
+    },
+    select: { id: true },
+  });
+
+  const normalizedValues = {
+    unit: payload.unit,
+    minWarning:
+      payload.minWarning != null ? toReadingFloat(payload.minWarning) : null,
+    maxWarning:
+      payload.maxWarning != null ? toReadingFloat(payload.maxWarning) : null,
+    minCritical:
+      payload.minCritical != null ? toReadingFloat(payload.minCritical) : null,
+    maxCritical:
+      payload.maxCritical != null ? toReadingFloat(payload.maxCritical) : null,
+    maxDelta: payload.maxDelta != null ? toReadingFloat(payload.maxDelta) : null,
+    continuousMinutes: payload.continuousMinutes ?? null,
+    isActive: payload.isActive,
+  };
+
+  if (existingThreshold) {
+    return prisma.sensorThreshold.update({
+      where: { id: existingThreshold.id },
+      data: normalizedValues,
+    });
+  }
+
+  const thresholdId = await getNextSequenceId(
+    prisma,
+    COUNTER_COLLECTIONS.SENSOR_THRESHOLDS
+  );
+
   return prisma.sensorThreshold.upsert({
     where: {
       deviceId_parameter: {
@@ -351,35 +396,12 @@ export const upsertSensorThreshold = async ({ sensorId, payload }) => {
         parameter: payload.parameter,
       },
     },
-    update: {
-      unit: payload.unit,
-      minWarning:
-        payload.minWarning != null ? Number(payload.minWarning).toFixed(4) : null,
-      maxWarning:
-        payload.maxWarning != null ? Number(payload.maxWarning).toFixed(4) : null,
-      minCritical:
-        payload.minCritical != null ? Number(payload.minCritical).toFixed(4) : null,
-      maxCritical:
-        payload.maxCritical != null ? Number(payload.maxCritical).toFixed(4) : null,
-      maxDelta: payload.maxDelta != null ? Number(payload.maxDelta).toFixed(4) : null,
-      continuousMinutes: payload.continuousMinutes ?? null,
-      isActive: payload.isActive,
-    },
+    update: normalizedValues,
     create: {
+      id: thresholdId,
       deviceId: sensorId,
       parameter: payload.parameter,
-      unit: payload.unit,
-      minWarning:
-        payload.minWarning != null ? Number(payload.minWarning).toFixed(4) : null,
-      maxWarning:
-        payload.maxWarning != null ? Number(payload.maxWarning).toFixed(4) : null,
-      minCritical:
-        payload.minCritical != null ? Number(payload.minCritical).toFixed(4) : null,
-      maxCritical:
-        payload.maxCritical != null ? Number(payload.maxCritical).toFixed(4) : null,
-      maxDelta: payload.maxDelta != null ? Number(payload.maxDelta).toFixed(4) : null,
-      continuousMinutes: payload.continuousMinutes ?? null,
-      isActive: payload.isActive,
+      ...normalizedValues,
     },
   });
 };

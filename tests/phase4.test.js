@@ -62,56 +62,65 @@ test.before(async () => {
 });
 
 test.after(async () => {
-  if (createdIncidentIds.length > 0) {
-    const assignments = await prisma.assignment.findMany({
-      where: { incidentId: { in: createdIncidentIds } },
-      select: { id: true },
-    });
-    const assignmentIds = assignments.map((a) => a.id);
+  try {
+    if (createdIncidentIds.length > 0) {
+      const assignments = await prisma.assignment.findMany({
+        where: { incidentId: { in: createdIncidentIds } },
+        select: { id: true },
+      });
+      const assignmentIds = assignments.map((a) => a.id);
 
-    await prisma.statusHistory.deleteMany({
-      where: {
-        OR: [
-          { recordType: 'INCIDENT', recordId: { in: createdIncidentIds } },
-          ...(assignmentIds.length > 0
-            ? [{ recordType: 'ASSIGNMENT', recordId: { in: assignmentIds } }]
-            : []),
-        ],
-      },
-    });
+      await prisma.statusHistory.deleteMany({
+        where: {
+          OR: [
+            { recordType: 'INCIDENT', recordId: { in: createdIncidentIds } },
+            ...(assignmentIds.length > 0
+              ? [{ recordType: 'ASSIGNMENT', recordId: { in: assignmentIds } }]
+              : []),
+          ],
+        },
+      });
 
-    await prisma.notification.deleteMany({
-      where: {
-        OR: [
-          {
-            eventType: { in: ['INCIDENT_REPORTED', 'INCIDENT_STATUS_CHANGED', 'ASSIGNMENT_UPDATED'] },
-            relatedRecordId: { in: createdIncidentIds },
-          },
-          ...(assignmentIds.length > 0
-            ? [
-                {
-                  eventType: 'ASSIGNMENT_CREATED',
-                  relatedRecordId: { in: assignmentIds },
-                },
-              ]
-            : []),
-        ],
-      },
-    });
+      await prisma.notification.deleteMany({
+        where: {
+          OR: [
+            {
+              eventType: { in: ['INCIDENT_REPORTED', 'INCIDENT_STATUS_CHANGED', 'ASSIGNMENT_UPDATED'] },
+              relatedRecordId: { in: createdIncidentIds },
+            },
+            ...(assignmentIds.length > 0
+              ? [
+                  {
+                    eventType: 'ASSIGNMENT_CREATED',
+                    relatedRecordId: { in: assignmentIds },
+                  },
+                ]
+              : []),
+          ],
+        },
+      });
 
-    await prisma.incident.deleteMany({
-      where: { id: { in: createdIncidentIds } },
-    });
+      await prisma.incidentMedia.deleteMany({
+        where: { incidentId: { in: createdIncidentIds } },
+      });
+      await prisma.assignment.deleteMany({
+        where: { incidentId: { in: createdIncidentIds } },
+      });
+      await prisma.incident.deleteMany({
+        where: { id: { in: createdIncidentIds } },
+      });
+    }
+
+    for (const fname of uploadedLocalFilenames) {
+      await fs.unlink(path.join(LOCAL_UPLOAD_DIR, fname)).catch(() => {});
+    }
+  } finally {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+    await disconnectDatabase();
   }
-
-  for (const fname of uploadedLocalFilenames) {
-    await fs.unlink(path.join(LOCAL_UPLOAD_DIR, fname)).catch(() => {});
-  }
-
-  if (server) {
-    await new Promise((resolve) => server.close(resolve));
-  }
-  await disconnectDatabase();
 });
 
 test('Phase 4 (1-3): Citizen creates leakage report, views own reports, and cannot view other citizens reports', async () => {

@@ -14,6 +14,7 @@ const BACKEND_DIR = path.resolve(__dirname, '..');
 const { default: app } = await import('../src/app.js');
 const { prisma, connectDatabase, disconnectDatabase } = await import('../src/config/database.js');
 const { generateAccessToken } = await import('../src/utils/jwt.js');
+const { COUNTER_COLLECTIONS, getNextSequenceId } = await import('../src/utils/idGenerator.js');
 
 let server;
 let baseUrl;
@@ -58,41 +59,57 @@ test.before(async () => {
 });
 
 test.after(async () => {
-  if (createdAnnouncementKeys.length > 0) {
-    await prisma.notification.deleteMany({
-      where: { announcementKey: { in: createdAnnouncementKeys } },
-    });
-  }
-
-  if (createdIncidentIds.length > 0) {
-    await prisma.notification.deleteMany({
-      where: {
-        eventType: {
-          in: ['INCIDENT_REPORTED', 'INCIDENT_STATUS_CHANGED', 'ASSIGNMENT_CREATED', 'ASSIGNMENT_UPDATED'],
-        },
-        relatedRecordId: { in: createdIncidentIds },
-      },
-    });
-    const assignments = await prisma.assignment.findMany({
-      where: { incidentId: { in: createdIncidentIds } },
-      select: { id: true },
-    });
-    const assignmentIds = assignments.map((a) => a.id);
-    if (assignmentIds.length > 0) {
+  try {
+    if (createdAnnouncementKeys.length > 0) {
       await prisma.notification.deleteMany({
-        where: { eventType: 'ASSIGNMENT_CREATED', relatedRecordId: { in: assignmentIds } },
-      });
-      await prisma.statusHistory.deleteMany({
-        where: { recordType: 'ASSIGNMENT', recordId: { in: assignmentIds } },
+        where: { announcementKey: { in: createdAnnouncementKeys } },
       });
     }
-    await prisma.statusHistory.deleteMany({
-      where: { recordType: 'INCIDENT', recordId: { in: createdIncidentIds } },
-    });
-    await prisma.incident.deleteMany({
-      where: { id: { in: createdIncidentIds } },
-    });
-  }
+
+    if (createdIncidentIds.length > 0) {
+      await prisma.notification.deleteMany({
+        where: {
+          eventType: {
+            in: ['INCIDENT_REPORTED', 'INCIDENT_STATUS_CHANGED', 'ASSIGNMENT_CREATED', 'ASSIGNMENT_UPDATED'],
+          },
+          relatedRecordId: { in: createdIncidentIds },
+        },
+      });
+      const assignments = await prisma.assignment.findMany({
+        where: { incidentId: { in: createdIncidentIds } },
+        select: { id: true },
+      });
+      const assignmentIds = assignments.map((a) => a.id);
+      if (assignmentIds.length > 0) {
+        await prisma.notification.deleteMany({
+          where: { eventType: 'ASSIGNMENT_CREATED', relatedRecordId: { in: assignmentIds } },
+        });
+        await prisma.statusHistory.deleteMany({
+          where: { recordType: 'ASSIGNMENT', recordId: { in: assignmentIds } },
+        });
+      }
+      await prisma.statusHistory.deleteMany({
+        where: { recordType: 'INCIDENT', recordId: { in: createdIncidentIds } },
+      });
+      await prisma.incidentMedia.deleteMany({
+        where: { incidentId: { in: createdIncidentIds } },
+      });
+      await prisma.assignment.deleteMany({
+        where: { incidentId: { in: createdIncidentIds } },
+      });
+      await prisma.incident.updateMany({
+        where: {
+          OR: [
+            { id: { in: createdIncidentIds } },
+            { duplicateOfId: { in: createdIncidentIds } },
+          ],
+        },
+        data: { duplicateOfId: null },
+      });
+      await prisma.incident.deleteMany({
+        where: { id: { in: createdIncidentIds } },
+      });
+    }
 
   if (createdBookingIds.length > 0) {
     await prisma.notification.deleteMany({
@@ -141,21 +158,24 @@ test.after(async () => {
     await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
   }
 
-  if (server) {
-    await new Promise((resolve) => server.close(resolve));
+  } finally {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+    await disconnectDatabase();
   }
-  await disconnectDatabase();
 });
 
 test('QA (Phase 0-1): DB constraints, decimal precision, index verification, transaction rollback & seed idempotency', async () => {
-  // 1. Verify expected indexes exist in MySQL INFORMATION_SCHEMA
-  const indexRows = await prisma.$queryRaw`
-    SELECT DISTINCT INDEX_NAME AS indexName
-    FROM INFORMATION_SCHEMA.STATISTICS
-    WHERE TABLE_SCHEMA = DATABASE()
-      AND TABLE_NAME IN ('users', 'incidents', 'tanker_bookings', 'notifications', 'sensor_readings', 'sensor_alerts')
-  `;
-  const indexNames = new Set(indexRows.map((r) => r.indexName));
+  // 1. Verify expected indexes exist in MongoDB Atlas collections
+  const indexNames = new Set();
+  for (const col of ['users', 'incidents', 'tanker_bookings', 'notifications', 'sensor_readings', 'sensor_alerts']) {
+    const res = await prisma.$runCommandRaw({ collStats: col });
+    for (const idxName of Object.keys(res?.indexSizes || {})) {
+      indexNames.add(idxName);
+    }
+  }
   for (const expectedIdx of [
     'idx_users_locality_id',
     'idx_incidents_locality_status',
@@ -164,27 +184,29 @@ test('QA (Phase 0-1): DB constraints, decimal precision, index verification, tra
     'idx_sensor_readings_device_param_time',
     'idx_sensor_alerts_locality_status_time',
   ]) {
-    assert.ok(indexNames.has(expectedIdx), `Expected MySQL index ${expectedIdx} to exist`);
+    assert.ok(indexNames.has(expectedIdx), `Expected MongoDB index ${expectedIdx} to exist`);
   }
 
-  // 2. Foreign-key violation raises Prisma P2003
+  // 2. Duplicate unique constraint raises Prisma P2002 (and missing localityId rejected at API/service layer)
   await assert.rejects(
     () =>
       prisma.tankerResource.create({
         data: {
-          tankerName: `BAD-FK-${Date.now()}`,
-          capacity: '5000.00',
+          id: 999999,
+          tankerName: 'AQX-TANKER-01',
+          capacity: 5000,
           localityId: 999999,
         },
       }),
-    (err) => err.code === 'P2003'
+    (err) => err.code === 'P2002'
   );
 
   // 3. Transaction rollback preserves atomicity when step 2 fails
   const beforeCount = await prisma.locality.count();
+  const rollbackId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.LOCALITIES);
   await assert.rejects(() =>
     prisma.$transaction(async (tx) => {
-      await tx.locality.create({ data: { name: `RollbackLoc-${Date.now()}` } });
+      await tx.locality.create({ data: { id: rollbackId, name: `RollbackLoc-${Date.now()}` } });
       throw new Error('Simulated transaction failure');
     })
   );
@@ -303,7 +325,7 @@ test('QA (Scenario A + B & Concurrency): Incident reject/duplicate lifecycle & c
   const inc1 = inc1Res.body.data.incident;
   createdIncidentIds.push(inc1.id);
   assert.equal(inc1.localityId, indiranagar.id);
-  assert.equal(inc1.latitude, '12.9784512');
+  assert.equal(Number(inc1.latitude), 12.9784512);
 
   // Create second & third incident for REJECTED and DUPLICATE workflow coverage
   const inc2Res = await requestJson(

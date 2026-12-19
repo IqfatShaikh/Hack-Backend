@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { prisma } from '../../config/database.js';
 import { env } from '../../config/env.js';
 import { ApiError } from '../../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../../utils/idGenerator.js';
 import { logger } from '../../utils/logger.js';
 import {
   buildVoiceAssistantPrompt,
@@ -202,8 +203,12 @@ export const createVoiceSession = async ({
         ? `Namaste ${requester.name}! Main AQUANEX AI hoon. Aap water leakage, quality, ya tanker booking ke baare mein pooch sakte hain.`
         : `Hello ${requester.name}, I am AQUANEX AI. How can I help you manage water issues today?`;
 
+  const conversationId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.VOICE_CONVERSATIONS);
+  const greetingMsgId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.VOICE_MESSAGES);
+
   const conversation = await prisma.voiceConversation.create({
     data: {
+      id: conversationId,
       sessionTokenId,
       userId: requester.id,
       userRole: requester.role,
@@ -213,6 +218,7 @@ export const createVoiceSession = async ({
       expiresAt,
       messages: {
         create: {
+          id: greetingMsgId,
           sender: 'ASSISTANT',
           inputMode: mode === 'TEXT_FALLBACK' ? 'TEXT' : 'VOICE',
           transcript: greetingTranscript,

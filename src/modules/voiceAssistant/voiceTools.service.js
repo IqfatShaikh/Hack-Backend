@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { prisma } from '../../config/database.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../../utils/idGenerator.js';
 import { INCIDENT_CATEGORIES, INCIDENT_STATUS_LIST, ASSIGNMENT_STATUS_LIST } from '../../constants/incidents.js';
 import { ROLES } from '../../constants/roles.js';
 import { TANKER_TYPES } from '../../constants/tankers.js';
@@ -450,8 +451,10 @@ export const executeAuthorizedVoiceTool = async ({
   }
 
   if (activeConversation) {
+    const toolMsgId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.VOICE_MESSAGES);
     await prisma.voiceMessage.create({
       data: {
+        id: toolMsgId,
         conversationId: activeConversation.id,
         sender: 'TOOL',
         inputMode: 'VOICE',

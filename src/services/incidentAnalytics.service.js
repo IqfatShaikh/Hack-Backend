@@ -1,4 +1,3 @@
-import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import {
   INCIDENT_CATEGORIES,
@@ -8,11 +7,11 @@ import {
 } from '../constants/incidents.js';
 import { ROLES } from '../constants/roles.js';
 import {
-  buildSqlWhere,
+  bucketCountByDate,
   computePeriodComparison,
   formatTimeSeriesChart,
   resolveTimeWindows,
-  sqlLocalityClause,
+  toUtcDateBucket,
 } from './analytics.helpers.js';
 
 const BACKLOG_STATUSES = [
@@ -65,19 +64,9 @@ export const getIncidentAnalytics = async ({
   const limit = filters.limit ?? 20;
   const skip = (page - 1) * limit;
 
-  const sqlClauses = [sqlLocalityClause(Prisma.sql`i.locality_id`, localityIds)];
-  if (filters.status) {
-    sqlClauses.push(Prisma.sql`i.status = ${filters.status}`);
-  }
-  if (filters.incidentType) {
-    sqlClauses.push(Prisma.sql`i.category = ${filters.incidentType}`);
-  }
-  if (dateRange) {
-    sqlClauses.push(
-      Prisma.sql`i.created_at >= ${dateRange.start} AND i.created_at <= ${dateRange.end}`
-    );
-  }
-  const sqlWhere = buildSqlWhere(sqlClauses);
+  const localityWhere = localityIds
+    ? { localityId: localityIds.length > 0 ? { in: localityIds } : -1 }
+    : {};
 
   const [
     totalIncidents,
@@ -85,9 +74,9 @@ export const getIncidentAnalytics = async ({
     categoryGroups,
     localityGroups,
     localities,
-    reportedOverTimeRows,
-    resolvedOverTimeRows,
-    resolutionStatsRows,
+    incidentsForTimeSeries,
+    eligibleIncidentsForResolved,
+    resolvedOrClosedIncidents,
     recentIncidents,
   ] = await Promise.all([
     prisma.incident.count({ where }),
@@ -110,40 +99,25 @@ export const getIncidentAnalytics = async ({
       where: localityIds ? { id: { in: localityIds } } : undefined,
       select: { id: true, name: true },
     }),
-    prisma.$queryRaw`
-      SELECT DATE_FORMAT(i.created_at, '%Y-%m-%d') AS bucket, COUNT(*) AS count
-      FROM incidents i
-      ${sqlWhere}
-      GROUP BY bucket
-      ORDER BY bucket ASC
-    `,
-    prisma.$queryRaw`
-      SELECT DATE_FORMAT(sh.created_at, '%Y-%m-%d') AS bucket, COUNT(DISTINCT i.id) AS count
-      FROM status_history sh
-      INNER JOIN incidents i ON i.id = sh.record_id
-      WHERE sh.record_type = 'INCIDENT'
-        AND sh.new_status = 'RESOLVED'
-        AND i.status NOT IN ('REJECTED', 'DUPLICATE')
-        ${localityIds ? Prisma.sql`AND ${sqlLocalityClause(Prisma.sql`i.locality_id`, localityIds)}` : Prisma.empty}
-        ${dateRange ? Prisma.sql`AND sh.created_at >= ${dateRange.start} AND sh.created_at <= ${dateRange.end}` : Prisma.empty}
-      GROUP BY bucket
-      ORDER BY bucket ASC
-    `,
-    prisma.$queryRaw`
-      SELECT
-        COUNT(DISTINCT i.id) AS sampleSize,
-        AVG(TIMESTAMPDIFF(SECOND, i.created_at, sh_min.resolvedAt)) AS avgSeconds
-      FROM incidents i
-      INNER JOIN (
-        SELECT record_id, MIN(created_at) AS resolvedAt
-        FROM status_history
-        WHERE record_type = 'INCIDENT' AND new_status = 'RESOLVED'
-        GROUP BY record_id
-      ) sh_min ON sh_min.record_id = i.id
-      WHERE i.status IN ('RESOLVED', 'CLOSED')
-        ${localityIds ? Prisma.sql`AND ${sqlLocalityClause(Prisma.sql`i.locality_id`, localityIds)}` : Prisma.empty}
-        ${dateRange ? Prisma.sql`AND i.created_at >= ${dateRange.start} AND i.created_at <= ${dateRange.end}` : Prisma.empty}
-    `,
+    prisma.incident.findMany({
+      where,
+      select: { createdAt: true },
+    }),
+    prisma.incident.findMany({
+      where: {
+        ...localityWhere,
+        status: { notIn: [INCIDENT_STATUS.REJECTED, INCIDENT_STATUS.DUPLICATE] },
+      },
+      select: { id: true },
+    }),
+    prisma.incident.findMany({
+      where: {
+        ...localityWhere,
+        status: { in: [INCIDENT_STATUS.RESOLVED, INCIDENT_STATUS.CLOSED] },
+        ...(dateRange ? { createdAt: { gte: dateRange.start, lte: dateRange.end } } : {}),
+      },
+      select: { id: true, createdAt: true },
+    }),
     prisma.incident.findMany({
       where,
       select: {
@@ -165,6 +139,76 @@ export const getIncidentAnalytics = async ({
       take: limit,
     }),
   ]);
+
+  const reportedOverTimeRows = bucketCountByDate(incidentsForTimeSeries, 'createdAt');
+
+  const eligibleIds = eligibleIncidentsForResolved.map((i) => i.id);
+  const resolvedHistoryForChart =
+    eligibleIds.length === 0
+      ? []
+      : await prisma.statusHistory.findMany({
+          where: {
+            recordType: 'INCIDENT',
+            newStatus: INCIDENT_STATUS.RESOLVED,
+            recordId: { in: eligibleIds },
+            ...(dateRange
+              ? { createdAt: { gte: dateRange.start, lte: dateRange.end } }
+              : {}),
+          },
+          select: { recordId: true, createdAt: true },
+        });
+
+  const resolvedBucketSets = new Map();
+  for (const sh of resolvedHistoryForChart) {
+    const bucket = toUtcDateBucket(sh.createdAt);
+    let set = resolvedBucketSets.get(bucket);
+    if (!set) {
+      set = new Set();
+      resolvedBucketSets.set(bucket, set);
+    }
+    set.add(sh.recordId);
+  }
+  const resolvedOverTimeRows = Array.from(resolvedBucketSets.entries())
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([bucket, set]) => ({ bucket, count: set.size }));
+
+  const resolvedIds = resolvedOrClosedIncidents.map((i) => i.id);
+  const minResolvedHistory =
+    resolvedIds.length === 0
+      ? []
+      : await prisma.statusHistory.findMany({
+          where: {
+            recordType: 'INCIDENT',
+            newStatus: INCIDENT_STATUS.RESOLVED,
+            recordId: { in: resolvedIds },
+          },
+          select: { recordId: true, createdAt: true },
+          orderBy: { createdAt: 'asc' },
+        });
+
+  const earliestResolvedMap = new Map();
+  for (const sh of minResolvedHistory) {
+    if (!earliestResolvedMap.has(sh.recordId)) {
+      earliestResolvedMap.set(sh.recordId, sh.createdAt);
+    }
+  }
+
+  let resolvedSampleSize = 0;
+  let totalResolutionSeconds = 0;
+  for (const inc of resolvedOrClosedIncidents) {
+    const resolvedAt = earliestResolvedMap.get(inc.id);
+    if (!resolvedAt) continue;
+    resolvedSampleSize += 1;
+    totalResolutionSeconds += Math.trunc(
+      (new Date(resolvedAt).getTime() - new Date(inc.createdAt).getTime()) / 1000
+    );
+  }
+  const resolutionStatsRows = [
+    {
+      sampleSize: resolvedSampleSize,
+      avgSeconds: resolvedSampleSize > 0 ? totalResolutionSeconds / resolvedSampleSize : null,
+    },
+  ];
 
   const byStatus = Object.fromEntries(INCIDENT_STATUS_LIST.map((s) => [s, 0]));
   for (const row of statusGroups) {

@@ -1,4 +1,3 @@
-import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import {
   BOOKING_STATUS,
@@ -6,11 +5,10 @@ import {
   TANKER_AVAILABILITY_LIST,
 } from '../constants/tankers.js';
 import {
-  buildSqlWhere,
+  bucketCountByDate,
   computePeriodComparison,
   formatTimeSeriesChart,
   resolveTimeWindows,
-  sqlLocalityClause,
 } from './analytics.helpers.js';
 
 /**
@@ -45,16 +43,13 @@ export const getTankerAnalytics = async ({ localityIds = null, filters = {} }) =
   const limit = filters.limit ?? 20;
   const skip = (page - 1) * limit;
 
-  const sqlClauses = [sqlLocalityClause(Prisma.sql`tb.locality_id`, localityIds)];
-  if (filters.status) {
-    sqlClauses.push(Prisma.sql`tb.status = ${filters.status}`);
-  }
-  if (dateRange) {
-    sqlClauses.push(
-      Prisma.sql`tb.created_at >= ${dateRange.start} AND tb.created_at <= ${dateRange.end}`
-    );
-  }
-  const sqlWhere = buildSqlWhere(sqlClauses);
+  const deliveredTrendWhere = {
+    ...resourceWhere,
+    status: BOOKING_STATUS.DELIVERED,
+    ...(dateRange
+      ? { updatedAt: { gte: dateRange.start, lte: dateRange.end } }
+      : {}),
+  };
 
   const [
     resourceGroups,
@@ -65,8 +60,8 @@ export const getTankerAnalytics = async ({ localityIds = null, filters = {} }) =
     localities,
     requestedQtyAgg,
     deliveredRequestedQtyAgg,
-    bookingsOverTimeRows,
-    deliveriesOverTimeRows,
+    bookingsForTimeSeries,
+    deliveriesForTimeSeries,
     recentBookings,
   ] = await Promise.all([
     prisma.tankerResource.groupBy({
@@ -107,22 +102,14 @@ export const getTankerAnalytics = async ({ localityIds = null, filters = {} }) =
       _sum: { quantity: true },
       _count: { _all: true },
     }),
-    prisma.$queryRaw`
-      SELECT DATE_FORMAT(tb.created_at, '%Y-%m-%d') AS bucket, COUNT(*) AS count
-      FROM tanker_bookings tb
-      ${sqlWhere}
-      GROUP BY bucket
-      ORDER BY bucket ASC
-    `,
-    prisma.$queryRaw`
-      SELECT DATE_FORMAT(tb.updated_at, '%Y-%m-%d') AS bucket, COUNT(*) AS count
-      FROM tanker_bookings tb
-      WHERE tb.status = 'DELIVERED'
-        ${localityIds ? Prisma.sql`AND ${sqlLocalityClause(Prisma.sql`tb.locality_id`, localityIds)}` : Prisma.empty}
-        ${dateRange ? Prisma.sql`AND tb.updated_at >= ${dateRange.start} AND tb.updated_at <= ${dateRange.end}` : Prisma.empty}
-      GROUP BY bucket
-      ORDER BY bucket ASC
-    `,
+    prisma.tankerBooking.findMany({
+      where: bookingWhere,
+      select: { createdAt: true },
+    }),
+    prisma.tankerBooking.findMany({
+      where: deliveredTrendWhere,
+      select: { updatedAt: true },
+    }),
     prisma.tankerBooking.findMany({
       where: bookingWhere,
       select: {
@@ -142,6 +129,9 @@ export const getTankerAnalytics = async ({ localityIds = null, filters = {} }) =
       take: limit,
     }),
   ]);
+
+  const bookingsOverTimeRows = bucketCountByDate(bookingsForTimeSeries, 'createdAt');
+  const deliveriesOverTimeRows = bucketCountByDate(deliveriesForTimeSeries, 'updatedAt');
 
   const resourcesByStatus = Object.fromEntries(
     TANKER_AVAILABILITY_LIST.map((s) => [s, 0])

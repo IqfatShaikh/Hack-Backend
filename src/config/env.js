@@ -17,7 +17,7 @@ const stripOuterQuotes = (val) =>
 /**
  * Normalizes DATABASE_URL from .env or Render/cloud dashboards:
  * - Strips accidental outer quotes/whitespace
- * - Validates mysql:// scheme and numeric port
+ * - Validates mongodb+srv://, mongodb://, or mysql:// schemes and numeric ports
  * - Safely percent-encodes unescaped special characters in database username/password
  */
 export const normalizeDatabaseUrl = (rawUrl) => {
@@ -26,10 +26,10 @@ export const normalizeDatabaseUrl = (rawUrl) => {
     return '';
   }
 
-  const schemeMatch = cleaned.match(/^(mysqls?):\/\/([\s\S]+)$/i);
+  const schemeMatch = cleaned.match(/^(mongodb\+srv|mongodb|mysqls?):\/\/([\s\S]+)$/i);
   if (!schemeMatch) {
     throw new Error(
-      'Invalid DATABASE_URL format. Must begin with mysql:// (e.g., mysql://user:password@host:3306/database).'
+      'Invalid DATABASE_URL format. Must begin with mongodb+srv://, mongodb://, or mysql://.'
     );
   }
 
@@ -40,27 +40,39 @@ export const normalizeDatabaseUrl = (rawUrl) => {
   const hostAndPath = atIdx >= 0 ? remainder.slice(atIdx + 1) : remainder;
 
   const hpMatch = hostAndPath.match(/^([^/?]+)([\s\S]*)$/);
-  const hostPort = hpMatch ? hpMatch[1] : '';
+  const hostPortList = hpMatch ? hpMatch[1] : '';
   const pathAndQuery = hpMatch ? hpMatch[2] : '';
 
-  if (!hostPort) {
+  if (!hostPortList) {
     throw new Error('Invalid DATABASE_URL: missing database host.');
   }
 
-  if (hostPort.includes(':')) {
-    const lastColon = hostPort.lastIndexOf(':');
-    const hostPart = hostPort.slice(0, lastColon);
-    const portPart = hostPort.slice(lastColon + 1);
-    const portNum = Number.parseInt(portPart, 10);
-    if (!hostPart || !/^\d+$/.test(portPart) || portNum < 1 || portNum > 65535) {
-      throw new Error(
-        `Invalid port "${portPart}" in DATABASE_URL. Provide a numeric MySQL port (e.g. 3306) without placeholders or outer quotes.`
-      );
+  // MongoDB seedlists may contain multiple comma-separated host[:port] entries
+  const hosts = hostPortList.split(',').map((h) => h.trim()).filter(Boolean);
+  if (hosts.length === 0) {
+    throw new Error('Invalid DATABASE_URL: missing database host.');
+  }
+
+  for (const hostPort of hosts) {
+    if (hostPort.includes(':')) {
+      if (scheme === 'mongodb+srv') {
+        throw new Error('Invalid DATABASE_URL: mongodb+srv:// URIs must not include a port number.');
+      }
+      const lastColon = hostPort.lastIndexOf(':');
+      const hostPart = hostPort.slice(0, lastColon);
+      const portPart = hostPort.slice(lastColon + 1);
+      const portNum = Number.parseInt(portPart, 10);
+      const defaultPortHint = scheme.startsWith('mongo') ? '27017' : '3306';
+      if (!hostPart || !/^\d+$/.test(portPart) || portNum < 1 || portNum > 65535) {
+        throw new Error(
+          `Invalid port "${portPart}" in DATABASE_URL. Provide a numeric port (e.g. ${defaultPortHint}) without placeholders or outer quotes.`
+        );
+      }
     }
   }
 
   if (!userInfo) {
-    return `${scheme}://${hostPort}${pathAndQuery}`;
+    return `${scheme}://${hostPortList}${pathAndQuery}`;
   }
 
   const encodeCredential = (rawCred) => {
@@ -83,7 +95,7 @@ export const normalizeDatabaseUrl = (rawUrl) => {
       ? `${encodeCredential(userInfo.slice(0, colonIdx))}:${encodeCredential(userInfo.slice(colonIdx + 1))}`
       : encodeCredential(userInfo);
 
-  return `${scheme}://${encodedAuth}@${hostPort}${pathAndQuery}`;
+  return `${scheme}://${encodedAuth}@${hostPortList}${pathAndQuery}`;
 };
 
 const nodeEnv = process.env.NODE_ENV || 'development';

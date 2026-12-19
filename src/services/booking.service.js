@@ -1,4 +1,4 @@
-import { prisma } from '../config/database.js';
+import { prisma, runTransaction } from '../config/database.js';
 import {
   ACTIVE_BOOKING_STATUSES,
   BOOKING_STATUS,
@@ -9,6 +9,8 @@ import {
 import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
+import { toCoordinateFloat, toQuantityFloat } from '../utils/numericPrecision.js';
 import { createBulkNotifications, createNotification } from './notification.service.js';
 
 const getPermittedLocalityIds = (user) => {
@@ -43,21 +45,21 @@ const formatBooking = (booking) => {
 };
 
 /**
- * Acquires a row-level MySQL lock on a TankerBooking inside a transaction
- * to serialize concurrent approvals, tanker allocations, dispatches, deliveries, and cancellations.
+ * Reads the current TankerBooking snapshot inside a MongoDB transaction.
+ * Concurrent mutations are serialized via conditional `updateMany` compare-and-set
+ * and MongoDB multi-document transaction write-conflict retries.
  */
-const lockBookingForUpdate = async (tx, bookingId) => {
-  const rows = await tx.$queryRaw`
-    SELECT id,
-           status,
-           quantity,
-           allocated_tanker_id AS allocatedTankerId,
-           assigned_ground_team_id AS assignedGroundTeamId
-    FROM tanker_bookings
-    WHERE id = ${bookingId}
-    FOR UPDATE
-  `;
-  return rows[0] || null;
+const fetchBookingSnapshot = async (tx, bookingId) => {
+  return tx.tankerBooking.findUnique({
+    where: { id: bookingId },
+    select: {
+      id: true,
+      status: true,
+      quantity: true,
+      allocatedTankerId: true,
+      assignedGroundTeamId: true,
+    },
+  });
 };
 
 const buildBookingSelectForRole = (role) => ({
@@ -208,8 +210,10 @@ const releaseTankerIfUnused = async (tx, tankerId, excludeBookingId, changedBy, 
       data: { availabilityStatus: TANKER_AVAILABILITY.AVAILABLE },
     });
 
+    const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: historyId,
         recordType: 'TANKER_RESOURCE',
         recordId: tankerId,
         oldStatus: TANKER_AVAILABILITY.DISPATCHED,
@@ -254,25 +258,60 @@ export const createBooking = async ({ requester, payload }) => {
   const lat = payload.latitude !== undefined ? payload.latitude : 0;
   const lng = payload.longitude !== undefined ? payload.longitude : 0;
 
-  return prisma.$transaction(async (tx) => {
+  const requestedDateDb = parseDateToDb(payload.requestedDate);
+  const requestedTimeDb = parseTimeToDb(payload.requestedTime);
+
+  return runTransaction(async (tx) => {
+    // Serialize concurrent booking submissions per citizen under MongoDB snapshot isolation
+    await tx.user.update({
+      where: { id: requester.id },
+      data: { updatedAt: new Date() },
+      select: { id: true },
+    });
+
+    const duplicateActiveBooking = await tx.tankerBooking.findFirst({
+      where: {
+        citizenId: requester.id,
+        localityId: locality.id,
+        requestedDate: requestedDateDb,
+        requestedTime: requestedTimeDb,
+        deliveryAddress: payload.deliveryAddress,
+        status: { in: [BOOKING_STATUS.PENDING, ...ACTIVE_BOOKING_STATUSES] },
+      },
+      select: { id: true },
+    });
+
+    if (duplicateActiveBooking) {
+      throw ApiError.conflict(
+        'An active tanker booking already exists for this delivery slot and address'
+      );
+    }
+
+    const bookingId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.TANKER_BOOKINGS);
+    const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
+
     const booking = await tx.tankerBooking.create({
       data: {
+        id: bookingId,
         citizenId: requester.id,
         localityId: locality.id,
         deliveryAddress: payload.deliveryAddress,
-        latitude: Number(lat).toFixed(7),
-        longitude: Number(lng).toFixed(7),
-        requestedDate: parseDateToDb(payload.requestedDate),
-        requestedTime: parseTimeToDb(payload.requestedTime),
-        quantity: payload.quantity.toFixed(2),
+        latitude: toCoordinateFloat(lat),
+        longitude: toCoordinateFloat(lng),
+        requestedDate: requestedDateDb,
+        requestedTime: requestedTimeDb,
+        quantity: toQuantityFloat(payload.quantity),
         reason: payload.reason,
         status: BOOKING_STATUS.PENDING,
+        allocatedTankerId: null,
+        assignedGroundTeamId: null,
       },
       select: buildBookingSelectForRole(requester.role),
     });
 
     await tx.statusHistory.create({
       data: {
+        id: historyId,
         recordType: 'TANKER_BOOKING',
         recordId: booking.id,
         oldStatus: null,
@@ -313,8 +352,8 @@ export const listBookings = async ({ requester, filters }) => {
   }
   if (filters.search) {
     where.OR = [
-      { deliveryAddress: { contains: filters.search } },
-      { reason: { contains: filters.search } },
+      { deliveryAddress: { contains: filters.search, mode: 'insensitive' } },
+      { reason: { contains: filters.search, mode: 'insensitive' } },
     ];
   }
 
@@ -400,10 +439,10 @@ export const updateBookingDetails = async ({ requester, bookingId, payload }) =>
         ? { deliveryAddress: payload.deliveryAddress }
         : {}),
       ...(payload.latitude !== undefined
-        ? { latitude: Number(payload.latitude).toFixed(7) }
+        ? { latitude: toCoordinateFloat(payload.latitude) }
         : {}),
       ...(payload.longitude !== undefined
-        ? { longitude: Number(payload.longitude).toFixed(7) }
+        ? { longitude: toCoordinateFloat(payload.longitude) }
         : {}),
       ...(payload.requestedDate !== undefined
         ? { requestedDate: parseDateToDb(payload.requestedDate) }
@@ -412,7 +451,7 @@ export const updateBookingDetails = async ({ requester, bookingId, payload }) =>
         ? { requestedTime: parseTimeToDb(payload.requestedTime) }
         : {}),
       ...(payload.quantity !== undefined
-        ? { quantity: payload.quantity.toFixed(2) }
+        ? { quantity: toQuantityFloat(payload.quantity) }
         : {}),
       ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
     },
@@ -436,8 +475,8 @@ export const approveBooking = async ({ requester, bookingId, note }) => {
     );
   }
 
-  return prisma.$transaction(async (tx) => {
-    const locked = await lockBookingForUpdate(tx, bookingId);
+  return runTransaction(async (tx) => {
+    const locked = await fetchBookingSnapshot(tx, bookingId);
     if (!locked) {
       throw ApiError.notFound(API_MESSAGES.BOOKING_NOT_FOUND);
     }
@@ -449,14 +488,23 @@ export const approveBooking = async ({ requester, bookingId, note }) => {
       );
     }
 
-    const updated = await tx.tankerBooking.update({
-      where: { id: bookingId },
+    const claim = await tx.tankerBooking.updateMany({
+      where: { id: bookingId, status: locked.status },
       data: { status: BOOKING_STATUS.APPROVED },
+    });
+    if (claim.count === 0) {
+      throw ApiError.conflict('Booking status changed concurrently; please retry');
+    }
+
+    const updated = await tx.tankerBooking.findUnique({
+      where: { id: bookingId },
       select: buildBookingSelectForRole(requester.role),
     });
 
+    const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: historyId,
         recordType: 'TANKER_BOOKING',
         recordId: bookingId,
         oldStatus: locked.status,
@@ -496,8 +544,8 @@ export const rejectBooking = async ({ requester, bookingId, reason }) => {
     );
   }
 
-  return prisma.$transaction(async (tx) => {
-    const locked = await lockBookingForUpdate(tx, bookingId);
+  return runTransaction(async (tx) => {
+    const locked = await fetchBookingSnapshot(tx, bookingId);
     if (!locked) {
       throw ApiError.notFound(API_MESSAGES.BOOKING_NOT_FOUND);
     }
@@ -509,18 +557,27 @@ export const rejectBooking = async ({ requester, bookingId, reason }) => {
       );
     }
 
-    const updated = await tx.tankerBooking.update({
-      where: { id: bookingId },
+    const claim = await tx.tankerBooking.updateMany({
+      where: { id: bookingId, status: locked.status },
       data: {
         status: BOOKING_STATUS.REJECTED,
         allocatedTankerId: null,
         assignedGroundTeamId: null,
       },
+    });
+    if (claim.count === 0) {
+      throw ApiError.conflict('Booking status changed concurrently; please retry');
+    }
+
+    const updated = await tx.tankerBooking.findUnique({
+      where: { id: bookingId },
       select: buildBookingSelectForRole(requester.role),
     });
 
+    const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: historyId,
         recordType: 'TANKER_BOOKING',
         recordId: bookingId,
         oldStatus: locked.status,
@@ -624,8 +681,8 @@ export const assignTankerAndTeam = async ({
     }
   }
 
-  return prisma.$transaction(async (tx) => {
-    const locked = await lockBookingForUpdate(tx, bookingId);
+  return runTransaction(async (tx) => {
+    const locked = await fetchBookingSnapshot(tx, bookingId);
     if (!locked) {
       throw ApiError.notFound(API_MESSAGES.BOOKING_NOT_FOUND);
     }
@@ -667,17 +724,31 @@ export const assignTankerAndTeam = async ({
       throw ApiError.conflict(API_MESSAGES.TANKER_OVERLAPPING_BOOKING);
     }
 
-    const updated = await tx.tankerBooking.update({
-      where: { id: bookingId },
+    const bookingClaim = await tx.tankerBooking.updateMany({
+      where: {
+        id: bookingId,
+        status: BOOKING_STATUS.APPROVED,
+        allocatedTankerId: null,
+      },
       data: {
         allocatedTankerId: tankerId,
         ...(groundTeamId ? { assignedGroundTeamId: groundTeamId } : {}),
       },
+    });
+
+    if (bookingClaim.count === 0) {
+      throw ApiError.conflict(API_MESSAGES.TANKER_ALREADY_ALLOCATED);
+    }
+
+    const updated = await tx.tankerBooking.findUnique({
+      where: { id: bookingId },
       select: buildBookingSelectForRole(requester.role),
     });
 
+    const resHistId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: resHistId,
         recordType: 'TANKER_RESOURCE',
         recordId: tankerId,
         oldStatus: TANKER_AVAILABILITY.AVAILABLE,
@@ -687,8 +758,10 @@ export const assignTankerAndTeam = async ({
       },
     });
 
+    const bookHistId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: bookHistId,
         recordType: 'TANKER_BOOKING',
         recordId: bookingId,
         oldStatus: BOOKING_STATUS.APPROVED,
@@ -750,8 +823,8 @@ export const dispatchBooking = async ({ requester, bookingId, note }) => {
     );
   }
 
-  return prisma.$transaction(async (tx) => {
-    const locked = await lockBookingForUpdate(tx, bookingId);
+  return runTransaction(async (tx) => {
+    const locked = await fetchBookingSnapshot(tx, bookingId);
     if (!locked) {
       throw ApiError.notFound(API_MESSAGES.BOOKING_NOT_FOUND);
     }
@@ -766,14 +839,23 @@ export const dispatchBooking = async ({ requester, bookingId, note }) => {
       throw ApiError.badRequest('Cannot dispatch booking before a tanker is allocated');
     }
 
-    const updated = await tx.tankerBooking.update({
-      where: { id: bookingId },
+    const claim = await tx.tankerBooking.updateMany({
+      where: { id: bookingId, status: locked.status },
       data: { status: BOOKING_STATUS.DISPATCHED },
+    });
+    if (claim.count === 0) {
+      throw ApiError.conflict('Booking status changed concurrently; please retry');
+    }
+
+    const updated = await tx.tankerBooking.findUnique({
+      where: { id: bookingId },
       select: buildBookingSelectForRole(requester.role),
     });
 
+    const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: historyId,
         recordType: 'TANKER_BOOKING',
         recordId: bookingId,
         oldStatus: locked.status,
@@ -839,8 +921,8 @@ export const confirmDelivery = async ({
     );
   }
 
-  return prisma.$transaction(async (tx) => {
-    const locked = await lockBookingForUpdate(tx, bookingId);
+  return runTransaction(async (tx) => {
+    const locked = await fetchBookingSnapshot(tx, bookingId);
     if (!locked) {
       throw ApiError.notFound(API_MESSAGES.BOOKING_NOT_FOUND);
     }
@@ -852,9 +934,16 @@ export const confirmDelivery = async ({
       );
     }
 
-    const updated = await tx.tankerBooking.update({
-      where: { id: bookingId },
+    const claim = await tx.tankerBooking.updateMany({
+      where: { id: bookingId, status: locked.status },
       data: { status: BOOKING_STATUS.DELIVERED },
+    });
+    if (claim.count === 0) {
+      throw ApiError.conflict('Booking status changed concurrently; please retry');
+    }
+
+    const updated = await tx.tankerBooking.findUnique({
+      where: { id: bookingId },
       select: buildBookingSelectForRole(requester.role),
     });
 
@@ -866,8 +955,10 @@ export const confirmDelivery = async ({
       `Released after delivery completion of booking #${bookingId}.`
     );
 
+    const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: historyId,
         recordType: 'TANKER_BOOKING',
         recordId: bookingId,
         oldStatus: locked.status,
@@ -947,8 +1038,8 @@ export const cancelBooking = async ({ requester, bookingId, reason }) => {
     );
   }
 
-  return prisma.$transaction(async (tx) => {
-    const locked = await lockBookingForUpdate(tx, bookingId);
+  return runTransaction(async (tx) => {
+    const locked = await fetchBookingSnapshot(tx, bookingId);
     if (!locked) {
       throw ApiError.notFound(API_MESSAGES.BOOKING_NOT_FOUND);
     }
@@ -966,12 +1057,19 @@ export const cancelBooking = async ({ requester, bookingId, reason }) => {
       );
     }
 
-    const updated = await tx.tankerBooking.update({
-      where: { id: bookingId },
+    const claim = await tx.tankerBooking.updateMany({
+      where: { id: bookingId, status: locked.status },
       data: {
         status: BOOKING_STATUS.CANCELLED,
         assignedGroundTeamId: null,
       },
+    });
+    if (claim.count === 0) {
+      throw ApiError.conflict('Booking status changed concurrently; please retry');
+    }
+
+    const updated = await tx.tankerBooking.findUnique({
+      where: { id: bookingId },
       select: buildBookingSelectForRole(requester.role),
     });
 
@@ -983,8 +1081,10 @@ export const cancelBooking = async ({ requester, bookingId, reason }) => {
       `Released after cancellation of booking #${bookingId}.`
     );
 
+    const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: historyId,
         recordType: 'TANKER_BOOKING',
         recordId: bookingId,
         oldStatus: locked.status,

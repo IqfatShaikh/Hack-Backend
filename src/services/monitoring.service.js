@@ -1,23 +1,16 @@
-import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
-import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
-import { ApiError } from '../utils/ApiError.js';
-import {
-  buildSqlWhere,
-  resolveAuthorizedLocalityIds,
-  sqlLocalityClause,
-} from './analytics.helpers.js';
+import { resolveAuthorizedLocalityIds } from './analytics.helpers.js';
 import { computeSensorHealthState } from './sensor.service.js';
 
-const buildReadingSourceClause = (sourceFilter) => {
+const buildReadingSourceWhere = (sourceFilter) => {
   if (sourceFilter === 'ACTUAL') {
-    return Prisma.sql`sr.source = 'ACTUAL'`;
+    return { source: 'ACTUAL' };
   }
   if (sourceFilter === 'SIMULATED') {
-    return Prisma.sql`sr.source IN ('SIMULATED', 'SIMULATOR')`;
+    return { source: { in: ['SIMULATED', 'SIMULATOR'] } };
   }
-  return Prisma.empty;
+  return {};
 };
 
 /**
@@ -42,57 +35,53 @@ export const getLiveLatestSensorReadings = async ({ requester, filters = {} }) =
     ? { localityId: localityIds.length > 0 ? { in: localityIds } : -1 }
     : {};
 
-  const [sensors, latestRows] = await Promise.all([
-    prisma.sensorDevice.findMany({
-      where: deviceWhere,
-      select: {
-        id: true,
-        assetId: true,
-        deviceName: true,
-        sensorType: true,
-        deviceStatus: true,
-        isActive: true,
-        lastSeenAt: true,
-        localityId: true,
-        locality: { select: { id: true, name: true } },
-      },
-      orderBy: { assetId: 'asc' },
-    }),
-    prisma.$queryRaw`
-      SELECT sr.device_id AS deviceId,
-             sr.parameter,
-             sr.value,
-             sr.unit,
-             sr.source,
-             sr.recorded_at AS recordedAt,
-             sr.received_at AS receivedAt
-      FROM sensor_readings sr
-      INNER JOIN sensor_devices sd ON sd.id = sr.device_id
-      INNER JOIN (
-        SELECT sr2.device_id, sr2.parameter, sr2.unit, sr2.source, MAX(sr2.recorded_at) AS maxRecordedAt
-        FROM sensor_readings sr2
-        INNER JOIN sensor_devices sd2 ON sd2.id = sr2.device_id
-        ${buildSqlWhere([
-          localityIds ? sqlLocalityClause(Prisma.sql`sd2.locality_id`, localityIds) : Prisma.empty,
-          filters.source === 'ACTUAL'
-            ? Prisma.sql`sr2.source = 'ACTUAL'`
-            : filters.source === 'SIMULATED'
-              ? Prisma.sql`sr2.source IN ('SIMULATED', 'SIMULATOR')`
-              : Prisma.empty,
-        ])}
-        GROUP BY sr2.device_id, sr2.parameter, sr2.unit, sr2.source
-      ) latest ON latest.device_id = sr.device_id
-              AND latest.parameter = sr.parameter
-              AND latest.unit = sr.unit
-              AND latest.source = sr.source
-              AND latest.maxRecordedAt = sr.recorded_at
-      ${buildSqlWhere([
-        localityIds ? sqlLocalityClause(Prisma.sql`sd.locality_id`, localityIds) : Prisma.empty,
-        buildReadingSourceClause(filters.source),
-      ])}
-      ORDER BY sr.recorded_at DESC
-    `,
-  ]);
+  const sensors = await prisma.sensorDevice.findMany({
+    where: deviceWhere,
+    select: {
+      id: true,
+      assetId: true,
+      deviceName: true,
+      sensorType: true,
+      deviceStatus: true,
+      isActive: true,
+      lastSeenAt: true,
+      localityId: true,
+      locality: { select: { id: true, name: true } },
+    },
+    orderBy: { assetId: 'asc' },
+  });
+
+  const sensorIds = sensors.map((s) => s.id);
+  const allReadings =
+    sensorIds.length === 0
+      ? []
+      : await prisma.sensorReading.findMany({
+          where: {
+            deviceId: { in: sensorIds },
+            ...buildReadingSourceWhere(filters.source),
+          },
+          select: {
+            deviceId: true,
+            parameter: true,
+            value: true,
+            unit: true,
+            source: true,
+            recordedAt: true,
+            receivedAt: true,
+          },
+          orderBy: [{ recordedAt: 'desc' }, { id: 'desc' }],
+        });
+
+  const seenLatestKeys = new Set();
+  const latestRows = [];
+  for (const row of allReadings) {
+    const key = `${row.deviceId}|${row.parameter}|${row.unit}|${row.source}`;
+    if (seenLatestKeys.has(key)) {
+      continue;
+    }
+    seenLatestKeys.add(key);
+    latestRows.push(row);
+  }
 
   const readingsByDevice = new Map();
   for (const row of latestRows) {

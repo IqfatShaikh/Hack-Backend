@@ -41,6 +41,8 @@ const normalizeError = (err) => {
         return ApiError.notFound(API_MESSAGES.RECORD_NOT_FOUND);
       case 'P2003':
         return ApiError.badRequest(API_MESSAGES.FOREIGN_KEY_ERROR);
+      case 'P2034':
+        return ApiError.conflict('Concurrent write conflict detected. Please retry the operation.');
       default:
         return new ApiError(HTTP_STATUS.BAD_REQUEST, err.message);
     }

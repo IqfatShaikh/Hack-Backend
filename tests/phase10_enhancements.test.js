@@ -46,44 +46,52 @@ test.before(async () => {
 });
 
 test.after(async () => {
-  if (createdComplaintIds.length > 0) {
-    await prisma.publicComplaint.deleteMany({ where: { id: { in: createdComplaintIds } } });
-  }
-  if (createdIncidentIds.length > 0) {
-    await prisma.aiRiskAnalysis.deleteMany({ where: { incidentId: { in: createdIncidentIds } } });
-    await prisma.notification.deleteMany({
-      where: {
-        eventType: { in: ['INCIDENT_REPORTED', 'INCIDENT_STATUS_CHANGED'] },
-        relatedRecordId: { in: createdIncidentIds },
-      },
-    });
-    await prisma.statusHistory.deleteMany({
-      where: { recordType: 'INCIDENT', recordId: { in: createdIncidentIds } },
-    });
-    await prisma.incident.deleteMany({ where: { id: { in: createdIncidentIds } } });
-  }
-  if (createdSensorIds.length > 0) {
-    await prisma.aiRiskAnalysis.deleteMany({ where: { sensorDeviceId: { in: createdSensorIds } } });
-    const alerts = await prisma.sensorAlert.findMany({
-      where: { deviceId: { in: createdSensorIds } },
-      select: { id: true },
-    });
-    const alertIds = alerts.map((a) => a.id);
-    if (alertIds.length > 0) {
-      await prisma.notification.deleteMany({
-        where: { eventType: 'SENSOR_ALERT', relatedRecordId: { in: alertIds } },
-      });
+  try {
+    if (createdComplaintIds.length > 0) {
+      await prisma.publicComplaint.deleteMany({ where: { id: { in: createdComplaintIds } } });
     }
-    await prisma.sensorAlert.deleteMany({ where: { deviceId: { in: createdSensorIds } } });
-    await prisma.sensorThreshold.deleteMany({ where: { deviceId: { in: createdSensorIds } } });
-    await prisma.sensorReading.deleteMany({ where: { deviceId: { in: createdSensorIds } } });
-    await prisma.sensorDevice.deleteMany({ where: { id: { in: createdSensorIds } } });
+    if (createdSensorIds.length > 0) {
+      await prisma.aiRiskAnalysis.deleteMany({ where: { sensorDeviceId: { in: createdSensorIds } } });
+      const alerts = await prisma.sensorAlert.findMany({
+        where: { deviceId: { in: createdSensorIds } },
+        select: { id: true },
+      });
+      const alertIds = alerts.map((a) => a.id);
+      if (alertIds.length > 0) {
+        await prisma.notification.deleteMany({
+          where: { eventType: 'SENSOR_ALERT', relatedRecordId: { in: alertIds } },
+        });
+      }
+      await prisma.sensorAlert.deleteMany({ where: { deviceId: { in: createdSensorIds } } });
+      await prisma.sensorThreshold.deleteMany({ where: { deviceId: { in: createdSensorIds } } });
+      await prisma.sensorReading.deleteMany({ where: { deviceId: { in: createdSensorIds } } });
+      await prisma.sensorDevice.deleteMany({ where: { id: { in: createdSensorIds } } });
+    }
+    if (createdIncidentIds.length > 0) {
+      // Clear any remaining suggestedIncident references before deleting incidents
+      await prisma.sensorAlert.updateMany({
+        where: { suggestedIncidentId: { in: createdIncidentIds } },
+        data: { suggestedIncidentId: null },
+      });
+      await prisma.aiRiskAnalysis.deleteMany({ where: { incidentId: { in: createdIncidentIds } } });
+      await prisma.notification.deleteMany({
+        where: {
+          eventType: { in: ['INCIDENT_REPORTED', 'INCIDENT_STATUS_CHANGED'] },
+          relatedRecordId: { in: createdIncidentIds },
+        },
+      });
+      await prisma.statusHistory.deleteMany({
+        where: { recordType: 'INCIDENT', recordId: { in: createdIncidentIds } },
+      });
+      await prisma.incident.deleteMany({ where: { id: { in: createdIncidentIds } } });
+    }
+  } finally {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+    await disconnectDatabase();
   }
-
-  if (server) {
-    await new Promise((resolve) => server.close(resolve));
-  }
-  await disconnectDatabase();
 });
 
 test('Milestone 1 (AI Risk Analysis): Gemini live/invalid/unavailable handling, PII exclusion, history & Admin review', async () => {

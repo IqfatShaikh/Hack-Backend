@@ -1,4 +1,3 @@
-import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import {
   ALERT_SEVERITY,
@@ -8,11 +7,11 @@ import {
   SENSOR_PARAMETER,
 } from '../constants/iot.js';
 import {
-  buildSqlWhere,
+  bucketCountByDate,
   computePeriodComparison,
   formatTimeSeriesChart,
   resolveTimeWindows,
-  sqlLocalityClause,
+  toUtcDateBucket,
 } from './analytics.helpers.js';
 import { computeSensorHealthState } from './sensor.service.js';
 
@@ -35,16 +34,6 @@ const resolveSourceFilter = (sourceFilter = 'ALL') => {
     return { in: SIMULATED_SOURCES };
   }
   return undefined;
-};
-
-const sqlSourceClause = (sourceFilter = 'ALL') => {
-  if (sourceFilter === 'ACTUAL') {
-    return Prisma.sql`sr.source = 'ACTUAL'`;
-  }
-  if (sourceFilter === 'SIMULATED') {
-    return Prisma.sql`sr.source IN ('SIMULATED', 'SIMULATOR')`;
-  }
-  return Prisma.empty;
 };
 
 /**
@@ -91,34 +80,16 @@ export const getSensorAndWaterAnalytics = async ({
       : {}),
   };
 
-  const readingSqlWhere = buildSqlWhere([
-    localityIds ? sqlLocalityClause(Prisma.sql`sd.locality_id`, localityIds) : Prisma.empty,
-    filters.parameter ? Prisma.sql`sr.parameter = ${filters.parameter}` : Prisma.empty,
-    sqlSourceClause(sourceFilter),
-    dateRange
-      ? Prisma.sql`sr.recorded_at >= ${dateRange.start} AND sr.recorded_at <= ${dateRange.end}`
-      : Prisma.empty,
-  ]);
-
-  const alertSqlWhere = buildSqlWhere([
-    localityIds ? sqlLocalityClause(Prisma.sql`sa.locality_id`, localityIds) : Prisma.empty,
-    filters.parameter ? Prisma.sql`sa.parameter = ${filters.parameter}` : Prisma.empty,
-    dateRange
-      ? Prisma.sql`sa.first_detected_at >= ${dateRange.start} AND sa.first_detected_at <= ${dateRange.end}`
-      : Prisma.empty,
-  ]);
-
   const [
     devices,
     sourceCounts,
     parameterUnitAggs,
-    latestByParamUnitSource,
-    readingsOverTimeRows,
+    matchingReadings,
     alertStatusGroups,
     alertSeverityGroups,
     alertLocalityGroups,
     topAlertingGroups,
-    alertsOverTimeRows,
+    alertsForTimeSeries,
     recentAlerts,
     localities,
   ] = await Promise.all([
@@ -148,49 +119,24 @@ export const getSensorAndWaterAnalytics = async ({
       _min: { value: true },
       _max: { value: true },
     }),
-    prisma.$queryRaw`
-      SELECT sr.parameter, sr.unit, sr.source, sr.value, sr.recorded_at AS recordedAt,
-             sd.id AS deviceId, sd.asset_id AS assetId, sd.device_name AS deviceName
-      FROM sensor_readings sr
-      INNER JOIN sensor_devices sd ON sd.id = sr.device_id
-      INNER JOIN (
-        SELECT sr2.parameter, sr2.unit, sr2.source, MAX(sr2.recorded_at) AS maxRecordedAt
-        FROM sensor_readings sr2
-        INNER JOIN sensor_devices sd2 ON sd2.id = sr2.device_id
-        ${buildSqlWhere([
-          localityIds ? sqlLocalityClause(Prisma.sql`sd2.locality_id`, localityIds) : Prisma.empty,
-          filters.parameter ? Prisma.sql`sr2.parameter = ${filters.parameter}` : Prisma.empty,
-          sourceFilter === 'ACTUAL'
-            ? Prisma.sql`sr2.source = 'ACTUAL'`
-            : sourceFilter === 'SIMULATED'
-              ? Prisma.sql`sr2.source IN ('SIMULATED', 'SIMULATOR')`
-              : Prisma.empty,
-          dateRange
-            ? Prisma.sql`sr2.recorded_at >= ${dateRange.start} AND sr2.recorded_at <= ${dateRange.end}`
-            : Prisma.empty,
-        ])}
-        GROUP BY sr2.parameter, sr2.unit, sr2.source
-      ) latest ON latest.parameter = sr.parameter
-              AND latest.unit = sr.unit
-              AND latest.source = sr.source
-              AND latest.maxRecordedAt = sr.recorded_at
-      ${readingSqlWhere}
-      ORDER BY sr.recorded_at DESC, sr.id DESC
-      LIMIT 50
-    `,
-    prisma.$queryRaw`
-      SELECT DATE_FORMAT(sr.recorded_at, '%Y-%m-%d') AS bucket,
-             sr.parameter,
-             sr.unit,
-             sr.source,
-             COUNT(*) AS count,
-             AVG(sr.value) AS avgValue
-      FROM sensor_readings sr
-      INNER JOIN sensor_devices sd ON sd.id = sr.device_id
-      ${readingSqlWhere}
-      GROUP BY bucket, sr.parameter, sr.unit, sr.source
-      ORDER BY bucket ASC
-    `,
+    prisma.sensorReading.findMany({
+      where: readingWhere,
+      select: {
+        parameter: true,
+        unit: true,
+        source: true,
+        value: true,
+        recordedAt: true,
+        device: {
+          select: {
+            id: true,
+            assetId: true,
+            deviceName: true,
+          },
+        },
+      },
+      orderBy: [{ recordedAt: 'desc' }, { id: 'desc' }],
+    }),
     prisma.sensorAlert.groupBy({
       by: ['status'],
       where: alertWhere,
@@ -213,13 +159,10 @@ export const getSensorAndWaterAnalytics = async ({
       orderBy: { _count: { deviceId: 'desc' } },
       take: 5,
     }),
-    prisma.$queryRaw`
-      SELECT DATE_FORMAT(sa.first_detected_at, '%Y-%m-%d') AS bucket, COUNT(*) AS count
-      FROM sensor_alerts sa
-      ${alertSqlWhere}
-      GROUP BY bucket
-      ORDER BY bucket ASC
-    `,
+    prisma.sensorAlert.findMany({
+      where: alertWhere,
+      select: { firstDetectedAt: true },
+    }),
     prisma.sensorAlert.findMany({
       where: alertWhere,
       select: {
@@ -294,6 +237,58 @@ export const getSensorAndWaterAnalytics = async ({
     sourceBreakdown[row.source] = row._count._all;
     totalAllSources += row._count._all;
   }
+
+  // Compute latest per (parameter, unit, source) and daily trends directly from ordered MongoDB readings
+  const latestByParamUnitSource = [];
+  const seenLatestKeys = new Set();
+  const readingTrendMap = new Map();
+
+  for (const r of matchingReadings) {
+    const latestKey = `${r.parameter}|${r.unit}|${r.source}`;
+    if (!seenLatestKeys.has(latestKey) && latestByParamUnitSource.length < 50) {
+      seenLatestKeys.add(latestKey);
+      latestByParamUnitSource.push({
+        parameter: r.parameter,
+        unit: r.unit,
+        source: r.source,
+        value: r.value,
+        recordedAt: r.recordedAt,
+        deviceId: r.device?.id ?? null,
+        assetId: r.device?.assetId ?? null,
+        deviceName: r.device?.deviceName ?? null,
+      });
+    }
+
+    const bucket = toUtcDateBucket(r.recordedAt);
+    const trendKey = `${bucket}|${r.parameter}|${r.unit}|${r.source}`;
+    let entry = readingTrendMap.get(trendKey);
+    if (!entry) {
+      entry = {
+        bucket,
+        parameter: r.parameter,
+        unit: r.unit,
+        source: r.source,
+        count: 0,
+        sum: 0,
+      };
+      readingTrendMap.set(trendKey, entry);
+    }
+    entry.count += 1;
+    entry.sum += Number(r.value);
+  }
+
+  const readingsOverTimeRows = Array.from(readingTrendMap.values())
+    .sort((a, b) => (a.bucket < b.bucket ? -1 : a.bucket > b.bucket ? 1 : 0))
+    .map((g) => ({
+      bucket: g.bucket,
+      parameter: g.parameter,
+      unit: g.unit,
+      source: g.source,
+      count: g.count,
+      avgValue: g.count > 0 ? g.sum / g.count : null,
+    }));
+
+  const alertsOverTimeRows = bucketCountByDate(alertsForTimeSeries, 'firstDetectedAt');
 
   const latestMap = new Map();
   for (const row of latestByParamUnitSource) {

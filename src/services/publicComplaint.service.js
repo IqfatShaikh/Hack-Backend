@@ -5,6 +5,7 @@ import {
 } from '../constants/authorities.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
 
 const getPermittedLocalityIds = (user) => {
   const ids = new Set(user.headedLocalityIds || []);
@@ -137,9 +138,11 @@ export const createPublicComplaint = async ({ requester, payload }) => {
   }
 
   const hasRef = Boolean(payload.externalReferenceNumber);
+  const complaintId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.PUBLIC_COMPLAINTS);
 
   return prisma.publicComplaint.create({
     data: {
+      id: complaintId,
       incidentId: payload.incidentId ?? null,
       citizenId: requester.id,
       localityId: resolvedLocalityId,

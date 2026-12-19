@@ -8,6 +8,11 @@ import {
 } from '../constants/notifications.js';
 import { API_MESSAGES } from '../constants/messages.js';
 import { ApiError } from '../utils/ApiError.js';
+import {
+  COUNTER_COLLECTIONS,
+  allocateSequenceIds,
+  getNextSequenceId,
+} from '../utils/idGenerator.js';
 
 const NOTIFICATION_SAFE_SELECT = {
   id: true,
@@ -55,8 +60,11 @@ export const createNotification = async (
 ) => {
   validateNotificationPayload({ recipientId, title, message, eventType });
 
+  const id = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.NOTIFICATIONS);
+
   return db.notification.create({
     data: {
+      id,
       recipientId,
       title: title.trim().slice(0, 180),
       message: message.trim(),
@@ -64,6 +72,7 @@ export const createNotification = async (
       relatedRecordId: relatedRecordId ?? null,
       createdById: createdById ?? null,
       announcementKey: announcementKey ?? null,
+      archivedAt: null,
     },
     select: NOTIFICATION_SAFE_SELECT,
   });
@@ -104,12 +113,18 @@ export const createBulkNotifications = async (
   const cleanTitle = title.trim().slice(0, 180);
   const cleanMessage = message.trim();
   const batchSize = NOTIFICATION_PAGINATION.BULK_BATCH_SIZE;
+  const allocatedIds = await allocateSequenceIds(
+    prisma,
+    COUNTER_COLLECTIONS.NOTIFICATIONS,
+    uniqueIds.length
+  );
   let totalInserted = 0;
 
   for (let i = 0; i < uniqueIds.length; i += batchSize) {
     const chunk = uniqueIds.slice(i, i + batchSize);
     const result = await db.notification.createMany({
-      data: chunk.map((recipientId) => ({
+      data: chunk.map((recipientId, idx) => ({
+        id: allocatedIds[i + idx],
         recipientId,
         title: cleanTitle,
         message: cleanMessage,
@@ -117,6 +132,7 @@ export const createBulkNotifications = async (
         relatedRecordId: relatedRecordId ?? null,
         createdById: createdById ?? null,
         announcementKey: announcementKey ?? null,
+        archivedAt: null,
       })),
     });
     totalInserted += result.count;
@@ -156,8 +172,8 @@ export const getUserNotifications = async ({ userId, filters }) => {
   }
   if (filters.search) {
     where.OR = [
-      { title: { contains: filters.search } },
-      { message: { contains: filters.search } },
+      { title: { contains: filters.search, mode: 'insensitive' } },
+      { message: { contains: filters.search, mode: 'insensitive' } },
     ];
   }
 

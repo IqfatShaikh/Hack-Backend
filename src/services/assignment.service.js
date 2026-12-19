@@ -1,4 +1,4 @@
-import { prisma } from '../config/database.js';
+import { prisma, runTransaction } from '../config/database.js';
 import {
   ACTIVE_ASSIGNMENT_STATUSES,
   ASSIGNMENT_STATUS,
@@ -9,6 +9,7 @@ import {
 import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
 import { createNotification } from './notification.service.js';
 
 const getPermittedLocalityIds = (user) => {
@@ -125,14 +126,11 @@ export const assignGroundTeamToIncident = async ({
     );
   }
 
-  return prisma.$transaction(async (tx) => {
-    const lockedIncidents = await tx.$queryRaw`
-      SELECT id, status, priority
-      FROM incidents
-      WHERE id = ${incidentId}
-      FOR UPDATE
-    `;
-    const lockedIncident = lockedIncidents[0];
+  return runTransaction(async (tx) => {
+    const lockedIncident = await tx.incident.findUnique({
+      where: { id: incidentId },
+      select: { id: true, status: true, priority: true },
+    });
     if (!lockedIncident) {
       throw ApiError.notFound(API_MESSAGES.INCIDENT_NOT_FOUND);
     }
@@ -154,32 +152,38 @@ export const assignGroundTeamToIncident = async ({
       throw ApiError.conflict(API_MESSAGES.DUPLICATE_ASSIGNMENT);
     }
 
+    const assignmentId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.ASSIGNMENTS);
     const assignment = await tx.assignment.create({
       data: {
+        id: assignmentId,
         incidentId,
         groundTeamId,
         assignedBy: requester.id,
         taskStatus: ASSIGNMENT_STATUS.ASSIGNED,
+        completedAt: null,
       },
       include: ASSIGNMENT_DETAIL_INCLUDE,
     });
 
-    if (
-      lockedIncident.status !== INCIDENT_STATUS.ASSIGNED ||
-      (priority && priority !== lockedIncident.priority)
-    ) {
-      await tx.incident.update({
-        where: { id: incidentId },
-        data: {
-          status: INCIDENT_STATUS.ASSIGNED,
-          ...(priority ? { priority } : {}),
-        },
-      });
+    // Unconditionally write-touch the parent Incident under transaction isolation
+    // so concurrent assignment attempts trigger deterministic MongoDB WriteConflict retries.
+    const incidentClaim = await tx.incident.updateMany({
+      where: { id: incidentId, status: lockedIncident.status },
+      data: {
+        status: INCIDENT_STATUS.ASSIGNED,
+        ...(priority ? { priority } : {}),
+        updatedAt: new Date(),
+      },
+    });
+    if (incidentClaim.count === 0) {
+      throw ApiError.conflict('Incident state changed concurrently; please retry');
     }
 
     if (lockedIncident.status !== INCIDENT_STATUS.ASSIGNED) {
+      const incHistoryId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
       await tx.statusHistory.create({
         data: {
+          id: incHistoryId,
           recordType: 'INCIDENT',
           recordId: incidentId,
           oldStatus: lockedIncident.status,
@@ -190,8 +194,10 @@ export const assignGroundTeamToIncident = async ({
       });
     }
 
+    const assignHistoryId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: assignHistoryId,
         recordType: 'ASSIGNMENT',
         recordId: assignment.id,
         oldStatus: null,
@@ -324,14 +330,11 @@ export const updateAssignmentStatus = async ({
     },
   });
 
-  return prisma.$transaction(async (tx) => {
-    const lockedAssignments = await tx.$queryRaw`
-      SELECT id, task_status AS taskStatus
-      FROM assignments
-      WHERE id = ${assignment.id}
-      FOR UPDATE
-    `;
-    const lockedAssignment = lockedAssignments[0];
+  return runTransaction(async (tx) => {
+    const lockedAssignment = await tx.assignment.findUnique({
+      where: { id: assignment.id },
+      select: { id: true, taskStatus: true },
+    });
     if (!lockedAssignment) {
       throw ApiError.notFound(API_MESSAGES.RECORD_NOT_FOUND);
     }
@@ -342,27 +345,34 @@ export const updateAssignmentStatus = async ({
       );
     }
 
-    const lockedIncidents = await tx.$queryRaw`
-      SELECT id, status
-      FROM incidents
-      WHERE id = ${assignment.incidentId}
-      FOR UPDATE
-    `;
-    const lockedIncidentStatus = lockedIncidents[0]?.status || fullIncident.status;
+    const lockedIncident = await tx.incident.findUnique({
+      where: { id: assignment.incidentId },
+      select: { id: true, status: true },
+    });
+    const lockedIncidentStatus = lockedIncident?.status || fullIncident.status;
 
-    const updatedAssignment = await tx.assignment.update({
-      where: { id: assignment.id },
+    const claimAssignment = await tx.assignment.updateMany({
+      where: { id: assignment.id, taskStatus: lockedAssignment.taskStatus },
       data: {
         taskStatus: nextStatus,
         ...(nextStatus === ASSIGNMENT_STATUS.COMPLETED
           ? { completedAt: new Date() }
           : {}),
       },
+    });
+    if (claimAssignment.count === 0) {
+      throw ApiError.conflict('Assignment status changed concurrently; please retry');
+    }
+
+    const updatedAssignment = await tx.assignment.findUnique({
+      where: { id: assignment.id },
       include: ASSIGNMENT_DETAIL_INCLUDE,
     });
 
+    const assignHistoryId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
     await tx.statusHistory.create({
       data: {
+        id: assignHistoryId,
         recordType: 'ASSIGNMENT',
         recordId: assignment.id,
         oldStatus: lockedAssignment.taskStatus,
@@ -405,8 +415,10 @@ export const updateAssignmentStatus = async ({
         data: { status: targetIncidentStatus },
       });
 
+      const incHistoryId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
       await tx.statusHistory.create({
         data: {
+          id: incHistoryId,
           recordType: 'INCIDENT',
           recordId: fullIncident.id,
           oldStatus: lockedIncidentStatus,
@@ -464,14 +476,11 @@ export const submitAssignmentInspection = async ({
     },
   });
 
-  return prisma.$transaction(async (tx) => {
-    const lockedAssignments = await tx.$queryRaw`
-      SELECT id, task_status AS taskStatus
-      FROM assignments
-      WHERE id = ${assignment.id}
-      FOR UPDATE
-    `;
-    const lockedAssignment = lockedAssignments[0];
+  return runTransaction(async (tx) => {
+    const lockedAssignment = await tx.assignment.findUnique({
+      where: { id: assignment.id },
+      select: { id: true, taskStatus: true },
+    });
     if (!lockedAssignment) {
       throw ApiError.notFound(API_MESSAGES.RECORD_NOT_FOUND);
     }
@@ -485,13 +494,11 @@ export const submitAssignmentInspection = async ({
       );
     }
 
-    const lockedIncidents = await tx.$queryRaw`
-      SELECT id, status
-      FROM incidents
-      WHERE id = ${assignment.incidentId}
-      FOR UPDATE
-    `;
-    const lockedIncidentStatus = lockedIncidents[0]?.status || fullIncident.status;
+    const lockedIncident = await tx.incident.findUnique({
+      where: { id: assignment.incidentId },
+      select: { id: true, status: true },
+    });
+    const lockedIncidentStatus = lockedIncident?.status || fullIncident.status;
 
     let nextTaskStatus = lockedAssignment.taskStatus;
     if (markCompleted) {
@@ -500,8 +507,8 @@ export const submitAssignmentInspection = async ({
       nextTaskStatus = ASSIGNMENT_STATUS.ON_SITE;
     }
 
-    const updatedAssignment = await tx.assignment.update({
-      where: { id: assignment.id },
+    const claimAssignment = await tx.assignment.updateMany({
+      where: { id: assignment.id, taskStatus: lockedAssignment.taskStatus },
       data: {
         inspectionNotes,
         ...(repairSummary !== undefined ? { repairSummary } : {}),
@@ -509,12 +516,21 @@ export const submitAssignmentInspection = async ({
         taskStatus: nextTaskStatus,
         ...(markCompleted ? { completedAt: new Date() } : {}),
       },
+    });
+    if (claimAssignment.count === 0) {
+      throw ApiError.conflict('Assignment status changed concurrently; please retry');
+    }
+
+    const updatedAssignment = await tx.assignment.findUnique({
+      where: { id: assignment.id },
       include: ASSIGNMENT_DETAIL_INCLUDE,
     });
 
     if (nextTaskStatus !== lockedAssignment.taskStatus) {
+      const assignHistoryId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
       await tx.statusHistory.create({
         data: {
+          id: assignHistoryId,
           recordType: 'ASSIGNMENT',
           recordId: assignment.id,
           oldStatus: lockedAssignment.taskStatus,
@@ -546,8 +562,10 @@ export const submitAssignmentInspection = async ({
         data: { status: targetIncidentStatus },
       });
 
+      const incHistoryId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
       await tx.statusHistory.create({
         data: {
+          id: incHistoryId,
           recordType: 'INCIDENT',
           recordId: fullIncident.id,
           oldStatus: lockedIncidentStatus,

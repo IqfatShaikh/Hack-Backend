@@ -1,4 +1,4 @@
-import { prisma } from '../config/database.js';
+import { prisma, runTransaction } from '../config/database.js';
 import {
   SENSOR_DEVICE_STATUS,
   SENSOR_PARAMETER,
@@ -7,6 +7,8 @@ import {
 import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
+import { toReadingFloat } from '../utils/numericPrecision.js';
 import { evaluateReadingThresholds } from './sensorAlert.service.js';
 
 const getPermittedLocalityIds = (user) => {
@@ -82,16 +84,63 @@ const persistReadingWithEvaluation = async ({
 
   const recordedAtDate = new Date(payload.recordedAt);
 
-  return prisma.$transaction(async (tx) => {
-    // Serialize per-device ingestion to prevent concurrent duplicate alerts or idempotency races
-    await tx.$queryRaw`SELECT id FROM sensor_devices WHERE id = ${device.id} FOR UPDATE`;
+  try {
+    return await runTransaction(async (tx) => {
+      // Touch device record in tx to serialize concurrent threshold evaluation cleanly under MongoDB transactions
+      await tx.sensorDevice.update({
+        where: { id: device.id },
+        data: updateLastSeen ? { lastSeenAt: new Date() } : { updatedAt: new Date() },
+        select: { id: true },
+      });
 
-    if (payload.idempotencyKey) {
-      const existingReading = await tx.sensorReading.findUnique({
-        where: { idempotencyKey: payload.idempotencyKey },
+      if (payload.idempotencyKey) {
+        const existingReading = await tx.sensorReading.findFirst({
+          where: { idempotencyKey: payload.idempotencyKey },
+          include: READING_INCLUDE,
+        });
+
+        if (existingReading) {
+          return {
+            duplicate: true,
+            reading: formatReadingResponse(existingReading),
+            evaluation: { evaluated: false, status: 'IDEMPOTENT_REPLAY', alert: null },
+          };
+        }
+      }
+
+      const readingId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.SENSOR_READINGS);
+      const reading = await tx.sensorReading.create({
+        data: {
+          id: readingId,
+          deviceId: device.id,
+          parameter: payload.parameter,
+          value: toReadingFloat(payload.value),
+          unit: payload.unit,
+          recordedAt: recordedAtDate,
+          source,
+          idempotencyKey: payload.idempotencyKey ?? null,
+        },
         include: READING_INCLUDE,
       });
 
+      const evaluation = await evaluateReadingThresholds({
+        device,
+        reading,
+        tx,
+      });
+
+      return {
+        duplicate: false,
+        reading: formatReadingResponse(reading),
+        evaluation,
+      };
+    });
+  } catch (err) {
+    if (err?.code === 'P2002' && payload.idempotencyKey) {
+      const existingReading = await prisma.sensorReading.findFirst({
+        where: { idempotencyKey: payload.idempotencyKey },
+        include: READING_INCLUDE,
+      });
       if (existingReading) {
         return {
           duplicate: true,
@@ -100,39 +149,8 @@ const persistReadingWithEvaluation = async ({
         };
       }
     }
-
-    const reading = await tx.sensorReading.create({
-      data: {
-        deviceId: device.id,
-        parameter: payload.parameter,
-        value: Number(payload.value).toFixed(4),
-        unit: payload.unit,
-        recordedAt: recordedAtDate,
-        source,
-        idempotencyKey: payload.idempotencyKey ?? null,
-      },
-      include: READING_INCLUDE,
-    });
-
-    if (updateLastSeen) {
-      await tx.sensorDevice.update({
-        where: { id: device.id },
-        data: { lastSeenAt: new Date() },
-      });
-    }
-
-    const evaluation = await evaluateReadingThresholds({
-      device,
-      reading,
-      tx,
-    });
-
-    return {
-      duplicate: false,
-      reading: formatReadingResponse(reading),
-      evaluation,
-    };
-  });
+    throw err;
+  }
 };
 
 /**

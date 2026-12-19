@@ -1,8 +1,20 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcrypt';
-import { PrismaClient } from '@prisma/client';
-
-const prisma = new PrismaClient();
+import { prisma, runTransaction } from '../src/config/database.js';
+import {
+  COUNTER_COLLECTIONS,
+  allocateSequenceIds,
+  getNextSequenceId,
+} from '../src/utils/idGenerator.js';
+import {
+  toCoordinateFloat,
+  toQuantityFloat,
+  toReadingFloat,
+} from '../src/utils/numericPrecision.js';
+import {
+  ensurePartialUniqueIndexes,
+  initializeAllCounters,
+} from './setupMongoIndexesAndCounters.js';
 
 /**
  * Generates a salted bcrypt password hash for development seed users.
@@ -24,10 +36,27 @@ const hashToken = (token) => {
   return crypto.createHash('sha256').update(token).digest('hex');
 };
 
-async function main() {
-  console.log('Starting AQUANEX Phase 1 database seed...');
+const upsertWithSeq = async (tx, model, collectionName, where, update, createData) => {
+  const existing = await tx[model].findUnique({ where, select: { id: true } });
+  if (existing) {
+    return tx[model].update({
+      where: { id: existing.id },
+      data: update,
+    });
+  }
+  const id = await getNextSequenceId(prisma, collectionName);
+  return tx[model].create({
+    data: { id, ...createData },
+  });
+};
 
-  const summary = await prisma.$transaction(async (tx) => {
+async function main() {
+  console.log('Starting AQUANEX MongoDB Atlas seed...');
+
+  await ensurePartialUniqueIndexes(prisma);
+  await initializeAllCounters(prisma);
+
+  const summary = await runTransaction(async (tx) => {
     // 1. Seed Development Sample Localities
     const localityDefs = [
       {
@@ -46,11 +75,14 @@ async function main() {
 
     const localities = {};
     for (const loc of localityDefs) {
-      localities[loc.name] = await tx.locality.upsert({
-        where: { name: loc.name },
-        update: { description: loc.description },
-        create: loc,
-      });
+      localities[loc.name] = await upsertWithSeq(
+        tx,
+        'locality',
+        COUNTER_COLLECTIONS.LOCALITIES,
+        { name: loc.name },
+        { description: loc.description },
+        loc
+      );
     }
 
     // 2. Seed Sample Users for All Four Roles
@@ -110,9 +142,12 @@ async function main() {
 
     const users = {};
     for (const user of userDefs) {
-      users[user.email] = await tx.user.upsert({
-        where: { email: user.email },
-        update: {
+      users[user.email] = await upsertWithSeq(
+        tx,
+        'user',
+        COUNTER_COLLECTIONS.USERS,
+        { email: user.email },
+        {
           name: user.name,
           phone: user.phone,
           role: user.role,
@@ -120,11 +155,11 @@ async function main() {
           passwordHash: defaultPasswordHash,
           isActive: true,
         },
-        create: {
+        {
           ...user,
           passwordHash: defaultPasswordHash,
-        },
-      });
+        }
+      );
     }
 
     // Link Locality Heads back to Localities
@@ -138,119 +173,144 @@ async function main() {
     });
 
     // 3. Seed Sensor Devices
-    const sensorIndira = await tx.sensorDevice.upsert({
-      where: { assetId: 'AQX-SENS-IND-001' },
-      update: {
+    const sensorIndira = await upsertWithSeq(
+      tx,
+      'sensorDevice',
+      COUNTER_COLLECTIONS.SENSOR_DEVICES,
+      { assetId: 'AQX-SENS-IND-001' },
+      {
         deviceName: 'Indiranagar Main Valve Flow & Quality Node',
         localityId: localities['Indiranagar Zone 4'].id,
         isActive: true,
       },
-      create: {
+      {
         deviceName: 'Indiranagar Main Valve Flow & Quality Node',
         deviceTokenHash: hashToken('dev-token-ind-001'),
         assetId: 'AQX-SENS-IND-001',
         localityId: localities['Indiranagar Zone 4'].id,
-        latitude: '12.9783692',
-        longitude: '77.6408356',
+        latitude: toCoordinateFloat(12.9783692),
+        longitude: toCoordinateFloat(77.6408356),
         isActive: true,
-      },
-    });
+      }
+    );
 
-    const sensorKoramangala = await tx.sensorDevice.upsert({
-      where: { assetId: 'AQX-SENS-KRM-002' },
-      update: {
+    const sensorKoramangala = await upsertWithSeq(
+      tx,
+      'sensorDevice',
+      COUNTER_COLLECTIONS.SENSOR_DEVICES,
+      { assetId: 'AQX-SENS-KRM-002' },
+      {
         deviceName: 'Koramangala Reservoir Pressure Node',
         localityId: localities['Koramangala Block 3'].id,
         isActive: true,
       },
-      create: {
+      {
         deviceName: 'Koramangala Reservoir Pressure Node',
         deviceTokenHash: hashToken('dev-token-krm-002'),
         assetId: 'AQX-SENS-KRM-002',
         localityId: localities['Koramangala Block 3'].id,
-        latitude: '12.9279232',
-        longitude: '77.6271078',
+        latitude: toCoordinateFloat(12.9279232),
+        longitude: toCoordinateFloat(77.6271078),
         isActive: true,
-      },
-    });
+      }
+    );
 
     // 4. Seed Tanker Resources
-    const tanker1 = await tx.tankerResource.upsert({
-      where: { tankerName: 'AQX-TANKER-01' },
-      update: {
-        capacity: '10000.00',
+    const tanker1 = await upsertWithSeq(
+      tx,
+      'tankerResource',
+      COUNTER_COLLECTIONS.TANKER_RESOURCES,
+      { tankerName: 'AQX-TANKER-01' },
+      {
+        capacity: toQuantityFloat(10000),
         tankerType: 'POTABLE',
         localityId: localities['Indiranagar Zone 4'].id,
         availabilityStatus: 'DISPATCHED',
       },
-      create: {
+      {
         tankerName: 'AQX-TANKER-01',
-        capacity: '10000.00',
+        capacity: toQuantityFloat(10000),
         tankerType: 'POTABLE',
         localityId: localities['Indiranagar Zone 4'].id,
         availabilityStatus: 'DISPATCHED',
-      },
-    });
+      }
+    );
 
-    await tx.tankerResource.upsert({
-      where: { tankerName: 'AQX-TANKER-02' },
-      update: {
-        capacity: '15000.00',
+    await upsertWithSeq(
+      tx,
+      'tankerResource',
+      COUNTER_COLLECTIONS.TANKER_RESOURCES,
+      { tankerName: 'AQX-TANKER-02' },
+      {
+        capacity: toQuantityFloat(15000),
         tankerType: 'EMERGENCY',
         localityId: localities['Whitefield Sector 2'].id,
         availabilityStatus: 'AVAILABLE',
       },
-      create: {
+      {
         tankerName: 'AQX-TANKER-02',
-        capacity: '15000.00',
+        capacity: toQuantityFloat(15000),
         tankerType: 'EMERGENCY',
         localityId: localities['Whitefield Sector 2'].id,
         availabilityStatus: 'AVAILABLE',
-      },
-    });
+      }
+    );
 
     // 5. Seed Operational Sample Records only once (idempotent guard)
     const existingIncidents = await tx.incident.count();
     if (existingIncidents === 0) {
       const now = new Date();
+      const readingIds = await allocateSequenceIds(
+        prisma,
+        COUNTER_COLLECTIONS.SENSOR_READINGS,
+        3
+      );
 
       await tx.sensorReading.createMany({
         data: [
           {
+            id: readingIds[0],
             deviceId: sensorIndira.id,
             parameter: 'PH',
-            value: '7.2500',
+            value: toReadingFloat(7.25),
             unit: 'pH',
             recordedAt: new Date(now.getTime() - 15 * 60 * 1000),
             source: 'MQTT',
+            idempotencyKey: null,
           },
           {
+            id: readingIds[1],
             deviceId: sensorIndira.id,
             parameter: 'TURBIDITY',
-            value: '1.1200',
+            value: toReadingFloat(1.12),
             unit: 'NTU',
             recordedAt: new Date(now.getTime() - 10 * 60 * 1000),
             source: 'MQTT',
+            idempotencyKey: null,
           },
           {
+            id: readingIds[2],
             deviceId: sensorKoramangala.id,
             parameter: 'PRESSURE',
-            value: '2.8500',
+            value: toReadingFloat(2.85),
             unit: 'bar',
             recordedAt: new Date(now.getTime() - 5 * 60 * 1000),
             source: 'HTTP_WEBHOOK',
+            idempotencyKey: null,
           },
         ],
       });
 
+      const incidentId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.INCIDENTS);
       const incident = await tx.incident.create({
         data: {
+          id: incidentId,
           reporterId: users['citizen.ananya@aquanex.io'].id,
           localityId: localities['Indiranagar Zone 4'].id,
           category: 'PIPE_LEAK',
           description: 'Significant water leakage near 100 Feet Road junction causing pressure drop.',
-          latitude: '12.9789000',
-          longitude: '77.6412000',
+          latitude: toCoordinateFloat(12.9789),
+          longitude: toCoordinateFloat(77.6412),
           address: '100 Feet Road, Indiranagar Zone 4',
           source: 'CITIZEN_APP',
           priority: 'HIGH',
@@ -258,8 +318,10 @@ async function main() {
         },
       });
 
+      const mediaId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.INCIDENT_MEDIA);
       await tx.incidentMedia.create({
         data: {
+          id: mediaId,
           incidentId: incident.id,
           mediaUrl: 'https://storage.aquanex.local/incidents/sample-pipe-leak.jpg',
           mediaType: 'IMAGE',
@@ -269,8 +331,10 @@ async function main() {
         },
       });
 
+      const assignmentId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.ASSIGNMENTS);
       const assignment = await tx.assignment.create({
         data: {
+          id: assignmentId,
           incidentId: incident.id,
           groundTeamId: users['team.indiranagar@aquanex.io'].id,
           assignedBy: users['head.indiranagar@aquanex.io'].id,
@@ -278,25 +342,33 @@ async function main() {
         },
       });
 
+      const bookingId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.TANKER_BOOKINGS);
       const booking = await tx.tankerBooking.create({
         data: {
+          id: bookingId,
           citizenId: users['citizen.karthik@aquanex.io'].id,
           localityId: localities['Whitefield Sector 2'].id,
           deliveryAddress: 'Plot 42, ITPL Main Road, Whitefield Sector 2',
-          latitude: '12.9850000',
-          longitude: '77.7366000',
-          requestedDate: new Date('2026-12-15'),
+          latitude: toCoordinateFloat(12.985),
+          longitude: toCoordinateFloat(77.7366),
+          requestedDate: new Date('2026-12-15T00:00:00.000Z'),
           requestedTime: new Date('1970-01-01T10:30:00.000Z'),
-          quantity: '5000.00',
+          quantity: toQuantityFloat(5000),
           reason: 'Scheduled pipeline maintenance interruption in sector.',
           status: 'DISPATCHED',
           allocatedTankerId: tanker1.id,
         },
       });
 
+      const historyIds = await allocateSequenceIds(
+        prisma,
+        COUNTER_COLLECTIONS.STATUS_HISTORY,
+        4
+      );
       await tx.statusHistory.createMany({
         data: [
           {
+            id: historyIds[0],
             recordType: 'INCIDENT',
             recordId: incident.id,
             oldStatus: null,
@@ -305,6 +377,7 @@ async function main() {
             note: 'Initial citizen report submitted.',
           },
           {
+            id: historyIds[1],
             recordType: 'INCIDENT',
             recordId: incident.id,
             oldStatus: 'SUBMITTED',
@@ -313,6 +386,7 @@ async function main() {
             note: 'Verified and dispatched to Indiranagar ground team.',
           },
           {
+            id: historyIds[2],
             recordType: 'ASSIGNMENT',
             recordId: assignment.id,
             oldStatus: null,
@@ -321,6 +395,7 @@ async function main() {
             note: 'Task assigned to Vikram Singh.',
           },
           {
+            id: historyIds[3],
             recordType: 'TANKER_BOOKING',
             recordId: booking.id,
             oldStatus: 'PENDING',
@@ -331,9 +406,15 @@ async function main() {
         ],
       });
 
+      const notifIds = await allocateSequenceIds(
+        prisma,
+        COUNTER_COLLECTIONS.NOTIFICATIONS,
+        2
+      );
       await tx.notification.createMany({
         data: [
           {
+            id: notifIds[0],
             recipientId: users['team.indiranagar@aquanex.io'].id,
             title: 'New Pipe Leak Assignment',
             message: 'You have been assigned to Incident #' + incident.id + ' in Indiranagar Zone 4.',
@@ -342,6 +423,7 @@ async function main() {
             isRead: false,
           },
           {
+            id: notifIds[1],
             recipientId: users['citizen.karthik@aquanex.io'].id,
             title: 'Water Tanker Dispatched',
             message: 'Tanker AQX-TANKER-01 has been dispatched for booking #' + booking.id + '.',
@@ -356,14 +438,16 @@ async function main() {
     // Ensure a second locality assignment exists for cross-team isolation testing
     const assignmentCount = await tx.assignment.count();
     if (assignmentCount < 2) {
+      const krmIncidentId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.INCIDENTS);
       const koramangalaIncident = await tx.incident.create({
         data: {
+          id: krmIncidentId,
           reporterId: users['citizen.karthik@aquanex.io'].id,
           localityId: localities['Koramangala Block 3'].id,
           category: 'LOW_PRESSURE',
           description: 'Pressure drop reported along 80 Feet Road feeder line.',
-          latitude: '12.9345000',
-          longitude: '77.6264000',
+          latitude: toCoordinateFloat(12.9345),
+          longitude: toCoordinateFloat(77.6264),
           address: '80 Feet Road, Koramangala Block 3',
           source: 'CITIZEN_APP',
           priority: 'MEDIUM',
@@ -371,8 +455,10 @@ async function main() {
         },
       });
 
+      const krmAssignId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.ASSIGNMENTS);
       await tx.assignment.create({
         data: {
+          id: krmAssignId,
           incidentId: koramangalaIncident.id,
           groundTeamId: users['team.koramangala@aquanex.io'].id,
           assignedBy: users['head.koramangala@aquanex.io'].id,
@@ -387,7 +473,7 @@ async function main() {
     };
   });
 
-  console.log('AQUANEX seed completed successfully:', summary);
+  console.log('AQUANEX MongoDB seed completed successfully:', summary);
 }
 
 main()

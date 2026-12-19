@@ -1,7 +1,8 @@
-import { prisma } from '../config/database.js';
+import { prisma, runTransaction } from '../config/database.js';
 import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
 import { hashPassword } from '../utils/password.js';
 
 const USER_SAFE_SELECT = {
@@ -58,9 +59,11 @@ export const createUserByAdmin = async (payload) => {
 
   const passwordHash = await hashPassword(payload.password);
 
-  return prisma.$transaction(async (tx) => {
+  return runTransaction(async (tx) => {
+    const userId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.USERS);
     const user = await tx.user.create({
       data: {
+        id: userId,
         name: payload.name,
         email: payload.email,
         passwordHash,
@@ -97,9 +100,9 @@ export const listUsers = async ({ requester, filters }) => {
   }
   if (filters.search) {
     where.OR = [
-      { name: { contains: filters.search } },
-      { email: { contains: filters.search } },
-      { phone: { contains: filters.search } },
+      { name: { contains: filters.search, mode: 'insensitive' } },
+      { email: { contains: filters.search, mode: 'insensitive' } },
+      { phone: { contains: filters.search, mode: 'insensitive' } },
     ];
   }
 
@@ -179,7 +182,7 @@ export const updateUserStatus = async ({ adminId, targetUserId, isActive }) => {
     throw ApiError.notFound(API_MESSAGES.RECORD_NOT_FOUND);
   }
 
-  return prisma.$transaction(async (tx) => {
+  return runTransaction(async (tx) => {
     const updatedUser = await tx.user.update({
       where: { id: targetUserId },
       data: { isActive },
@@ -224,7 +227,7 @@ export const updateUserRole = async ({ adminId, targetUserId, role, localityId }
     }
   }
 
-  return prisma.$transaction(async (tx) => {
+  return runTransaction(async (tx) => {
     // Clear locality head assignment if user is no longer head of previous locality
     if (existing.role === ROLES.LOCALITY_HEAD && (role !== ROLES.LOCALITY_HEAD || localityId !== existing.localityId)) {
       await tx.locality.updateMany({
@@ -323,7 +326,7 @@ export const updateUserByAdmin = async ({
   }
 
   if (phone && phone !== existing.phone) {
-    const duplicatePhone = await prisma.user.findUnique({
+    const duplicatePhone = await prisma.user.findFirst({
       where: { phone },
       select: { id: true },
     });
@@ -332,7 +335,7 @@ export const updateUserByAdmin = async ({
     }
   }
 
-  return prisma.$transaction(async (tx) => {
+  return runTransaction(async (tx) => {
     if (
       existing.role === ROLES.LOCALITY_HEAD &&
       (nextRole !== ROLES.LOCALITY_HEAD || nextLocalityId !== existing.localityId)
@@ -379,7 +382,7 @@ export const updateMyProfile = async ({ userId, name, phone }) => {
   }
 
   if (phone && phone !== existing.phone) {
-    const duplicatePhone = await prisma.user.findUnique({
+    const duplicatePhone = await prisma.user.findFirst({
       where: { phone },
       select: { id: true },
     });

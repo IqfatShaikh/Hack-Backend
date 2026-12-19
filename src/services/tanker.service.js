@@ -1,4 +1,4 @@
-import { prisma } from '../config/database.js';
+import { prisma, runTransaction } from '../config/database.js';
 import {
   ACTIVE_BOOKING_STATUSES,
   TANKER_AVAILABILITY,
@@ -6,6 +6,8 @@ import {
 import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
+import { toQuantityFloat } from '../utils/numericPrecision.js';
 
 const getPermittedLocalityIds = (user) => {
   const ids = new Set(user.headedLocalityIds || []);
@@ -67,11 +69,15 @@ export const registerTanker = async ({ requester, payload }) => {
     throw ApiError.conflict(API_MESSAGES.TANKER_NAME_EXISTS);
   }
 
-  return prisma.$transaction(async (tx) => {
+  return runTransaction(async (tx) => {
+    const tankerId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.TANKER_RESOURCES);
+    const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
+
     const tanker = await tx.tankerResource.create({
       data: {
+        id: tankerId,
         tankerName: payload.tankerName,
-        capacity: payload.capacity.toFixed(2),
+        capacity: toQuantityFloat(payload.capacity),
         tankerType: payload.tankerType,
         localityId: payload.localityId,
         availabilityStatus: payload.availabilityStatus,
@@ -81,6 +87,7 @@ export const registerTanker = async ({ requester, payload }) => {
 
     await tx.statusHistory.create({
       data: {
+        id: historyId,
         recordType: 'TANKER_RESOURCE',
         recordId: tanker.id,
         oldStatus: null,
@@ -114,7 +121,7 @@ export const listTankers = async ({ requester, filters }) => {
     };
   }
   if (filters.search) {
-    where.tankerName = { contains: filters.search };
+    where.tankerName = { contains: filters.search, mode: 'insensitive' };
   }
 
   if (requester.role === ROLES.LOCALITY_HEAD) {
@@ -153,7 +160,7 @@ export const checkTankerAvailability = async ({ requester, filters }) => {
     where.tankerType = filters.tankerType;
   }
   if (filters.minCapacity) {
-    where.capacity = { gte: filters.minCapacity.toFixed(2) };
+    where.capacity = { gte: toQuantityFloat(filters.minCapacity) };
   }
 
   if (requester.role === ROLES.ADMIN) {
@@ -299,7 +306,7 @@ export const updateTanker = async ({ tankerId, payload }) => {
     where: { id: tankerId },
     data: {
       ...(payload.tankerName !== undefined ? { tankerName: payload.tankerName } : {}),
-      ...(payload.capacity !== undefined ? { capacity: payload.capacity.toFixed(2) } : {}),
+      ...(payload.capacity !== undefined ? { capacity: toQuantityFloat(payload.capacity) } : {}),
       ...(payload.tankerType !== undefined ? { tankerType: payload.tankerType } : {}),
       ...(payload.localityId !== undefined ? { localityId: payload.localityId } : {}),
     },
@@ -337,7 +344,7 @@ export const updateTankerStatus = async ({
     throw ApiError.conflict(API_MESSAGES.TANKER_IN_ACTIVE_USE);
   }
 
-  return prisma.$transaction(async (tx) => {
+  return runTransaction(async (tx) => {
     const updated = await tx.tankerResource.update({
       where: { id: tankerId },
       data: { availabilityStatus },
@@ -345,8 +352,10 @@ export const updateTankerStatus = async ({
     });
 
     if (existing.availabilityStatus !== availabilityStatus) {
+      const historyId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.STATUS_HISTORY);
       await tx.statusHistory.create({
         data: {
+          id: historyId,
           recordType: 'TANKER_RESOURCE',
           recordId: tankerId,
           oldStatus: existing.availabilityStatus,

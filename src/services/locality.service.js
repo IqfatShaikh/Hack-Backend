@@ -1,7 +1,8 @@
-import { prisma } from '../config/database.js';
+import { prisma, runTransaction } from '../config/database.js';
 import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
 
 const LOCALITY_ADMIN_INCLUDE = {
   localityHead: {
@@ -41,8 +42,8 @@ export const listLocalities = async ({ requester, filters }) => {
 
   if (filters.search) {
     where.OR = [
-      { name: { contains: filters.search } },
-      { description: { contains: filters.search } },
+      { name: { contains: filters.search, mode: 'insensitive' } },
+      { description: { contains: filters.search, mode: 'insensitive' } },
     ];
   }
 
@@ -242,7 +243,7 @@ export const createLocality = async ({ name, description, localityHeadId }) => {
     }
   }
 
-  return prisma.$transaction(async (tx) => {
+  return runTransaction(async (tx) => {
     if (localityHeadId) {
       await tx.locality.updateMany({
         where: { localityHeadId },
@@ -250,8 +251,10 @@ export const createLocality = async ({ name, description, localityHeadId }) => {
       });
     }
 
+    const localityId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.LOCALITIES);
     const locality = await tx.locality.create({
       data: {
+        id: localityId,
         name,
         description: description ?? null,
         localityHeadId: localityHeadId ?? null,

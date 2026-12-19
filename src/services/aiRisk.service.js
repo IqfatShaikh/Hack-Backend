@@ -1,7 +1,8 @@
-import { prisma } from '../config/database.js';
+import { prisma, runTransaction } from '../config/database.js';
 import { env } from '../config/env.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
 import { logger } from '../utils/logger.js';
 import { geminiOutputSchema } from '../validations/aiRisk.validation.js';
 
@@ -234,8 +235,11 @@ export const analyzeIncidentRisk = async ({
     ? 'GEMINI_LIVE'
     : `FALLBACK_${geminiResult.reason}`;
 
+  const analysisId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.AI_RISK_ANALYSES);
+
   const analysis = await prisma.aiRiskAnalysis.create({
     data: {
+      id: analysisId,
       analysisScope: 'INCIDENT',
       incidentId: incident.id,
       requestedById: requester.id,
@@ -346,8 +350,11 @@ export const analyzeSensorPatternRisk = async ({
 
   const resolved = geminiResult.ok ? geminiResult.data : fallback;
 
+  const analysisId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.AI_RISK_ANALYSES);
+
   return prisma.aiRiskAnalysis.create({
     data: {
+      id: analysisId,
       analysisScope: 'SENSOR_PATTERN',
       sensorDeviceId: sensor.id,
       sensorAlertId: activeAlerts[0]?.id ?? null,
@@ -474,7 +481,7 @@ export const reviewAiAnalysis = async ({
   const mappedPriority =
     existing.suggestedPriority === 'URGENT' ? 'CRITICAL' : existing.suggestedPriority;
 
-  return prisma.$transaction(async (tx) => {
+  return runTransaction(async (tx) => {
     const updated = await tx.aiRiskAnalysis.update({
       where: { id: analysisId },
       data: {

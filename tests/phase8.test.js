@@ -77,6 +77,8 @@ test.after(async () => {
         ],
       },
     });
+    await prisma.incidentMedia.deleteMany({ where: { incidentId: { in: createdIncidentIds } } });
+    await prisma.assignment.deleteMany({ where: { incidentId: { in: createdIncidentIds } } });
     await prisma.incident.deleteMany({ where: { id: { in: createdIncidentIds } } });
   }
 

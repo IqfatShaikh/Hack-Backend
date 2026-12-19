@@ -1,8 +1,9 @@
-import { prisma } from '../config/database.js';
+import { prisma, runTransaction } from '../config/database.js';
 import { env } from '../config/env.js';
 import { API_MESSAGES } from '../constants/messages.js';
 import { ROLES } from '../constants/roles.js';
 import { ApiError } from '../utils/ApiError.js';
+import { COUNTER_COLLECTIONS, getNextSequenceId } from '../utils/idGenerator.js';
 import {
   generateAccessToken,
   generateRefreshToken,
@@ -47,14 +48,17 @@ const USER_SAFE_SELECT = {
 const issueTokenPair = async (db, user, metadata = {}) => {
   const accessToken = generateAccessToken(user);
   const refreshToken = generateRefreshToken(user);
+  const tokenId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.REFRESH_TOKENS);
 
   await db.refreshToken.create({
     data: {
+      id: tokenId,
       userId: user.id,
       tokenHash: hashToken(refreshToken),
       userAgent: metadata.userAgent?.slice(0, 255) || null,
       ipAddress: metadata.ipAddress?.slice(0, 45) || null,
       expiresAt: getTokenExpiryDate(refreshToken),
+      revokedAt: null,
     },
   });
 
@@ -100,9 +104,11 @@ export const registerCitizen = async (payload, metadata) => {
 
   const passwordHash = await hashPassword(payload.password);
 
-  return prisma.$transaction(async (tx) => {
+  return runTransaction(async (tx) => {
+    const userId = await getNextSequenceId(prisma, COUNTER_COLLECTIONS.USERS);
     const user = await tx.user.create({
       data: {
+        id: userId,
         name: payload.name,
         email: payload.email,
         passwordHash,
@@ -187,11 +193,20 @@ export const refreshSession = async (refreshToken, metadata) => {
     throw ApiError.forbidden(API_MESSAGES.ACCOUNT_INACTIVE);
   }
 
-  return prisma.$transaction(async (tx) => {
-    await tx.refreshToken.update({
-      where: { id: storedToken.id },
+  return runTransaction(async (tx) => {
+    const revoked = await tx.refreshToken.updateMany({
+      where: { id: storedToken.id, revokedAt: null },
       data: { revokedAt: new Date() },
     });
+
+    if (revoked.count === 0) {
+      // Concurrent refresh detected: revoke all sessions for safety
+      await tx.refreshToken.updateMany({
+        where: { userId: storedToken.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      throw ApiError.unauthorized(API_MESSAGES.REFRESH_TOKEN_INVALID);
+    }
 
     const tokens = await issueTokenPair(tx, storedToken.user, metadata);
     return { user: storedToken.user, tokens };
