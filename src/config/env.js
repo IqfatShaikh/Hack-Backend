@@ -110,13 +110,27 @@ if (Number.isNaN(bcryptSaltRounds) || bcryptSaltRounds < 4 || bcryptSaltRounds >
   throw new Error('Invalid BCRYPT_SALT_ROUNDS. Must be between 4 and 20.');
 }
 
-const databaseUrl = normalizeDatabaseUrl(process.env.DATABASE_URL || '');
+const rawPrimaryDbUrl = stripOuterQuotes(process.env.DATABASE_URL || '');
+const rawFallbackMongoUri = stripOuterQuotes(process.env.MONGODB_URI || '');
+const shouldUseMongoFallback =
+  /^mongodb(\+srv)?:\/\//i.test(rawFallbackMongoUri) &&
+  (!rawPrimaryDbUrl || /^mysqls?:\/\//i.test(rawPrimaryDbUrl));
+
+const databaseUrl = normalizeDatabaseUrl(
+  shouldUseMongoFallback ? rawFallbackMongoUri : rawPrimaryDbUrl
+);
 if (databaseUrl) {
   process.env.DATABASE_URL = databaseUrl;
 }
 
 if (nodeEnv !== 'test' && !databaseUrl) {
   throw new Error('Missing required environment variable: DATABASE_URL');
+}
+
+if (nodeEnv !== 'test' && /^mysqls?:\/\//i.test(databaseUrl)) {
+  throw new Error(
+    'DATABASE_URL uses mysql://, but Prisma datasource provider is "mongodb". Update DATABASE_URL in Render Environment Variables to your MongoDB Atlas URI (mongodb+srv://... or mongodb://.../aquanex).'
+  );
 }
 
 const jwtAccessSecret =
