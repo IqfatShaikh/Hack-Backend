@@ -216,14 +216,23 @@ export const assertProductionConfig = (config) => {
   }
 };
 
-const rawOrigins = process.env.CORS_ORIGIN || 'http://localhost:3000';
-const corsOrigins =
+const normalizeOrigin = (rawOrigin) =>
+  stripOuterQuotes(rawOrigin).replace(/\/+$/, '');
+
+const rawOrigins = stripOuterQuotes(process.env.CORS_ORIGIN || 'http://localhost:3000');
+const parsedCorsOrigins =
   rawOrigins === '*'
     ? '*'
-    : rawOrigins
-        .split(',')
-        .map((origin) => origin.trim())
-        .filter(Boolean);
+    : Array.from(
+        new Set(
+          [
+            ...rawOrigins.split(',').map(normalizeOrigin),
+            ...(process.env.FRONTEND_BASE_URL ? [normalizeOrigin(process.env.FRONTEND_BASE_URL)] : []),
+            ...(process.env.RENDER === 'true' ? ['https://hack-frontend-flax.vercel.app'] : []),
+          ].filter(Boolean)
+        )
+      );
+const corsOrigins = parsedCorsOrigins;
 
 const parsePositiveInt = (rawValue, fallback) => {
   const parsed = Number.parseInt(rawValue || String(fallback), 10);

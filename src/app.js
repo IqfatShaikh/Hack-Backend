@@ -27,8 +27,9 @@ app.use(requestContextMiddleware);
 // Security HTTP headers
 app.use(helmet());
 
-// Cross-Origin Resource Sharing
+// Cross-Origin Resource Sharing (including explicit OPTIONS preflight)
 app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 // Request payload parsing
 app.use(express.json({ limit: '1mb' }));
