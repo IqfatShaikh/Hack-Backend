@@ -14,10 +14,12 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 
 export const REFRESH_COOKIE_NAME = 'aquanex_refresh_token';
 
+const isCrossSiteHttps = env.isProduction || process.env.RENDER === 'true';
+
 const REFRESH_COOKIE_OPTIONS = {
   httpOnly: true,
-  sameSite: env.isProduction ? 'none' : 'lax',
-  secure: env.isProduction,
+  sameSite: isCrossSiteHttps ? 'none' : 'lax',
+  secure: isCrossSiteHttps,
   path: `${env.apiPrefix}/auth`,
   maxAge: 7 * 24 * 60 * 60 * 1000,
 };
